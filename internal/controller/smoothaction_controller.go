@@ -32,6 +32,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	smoothv1 "github.com/mbergo/smooth-operator/api/v1"
+	"github.com/mbergo/smooth-operator/internal/chart"
 	"github.com/mbergo/smooth-operator/internal/executor"
 	"github.com/mbergo/smooth-operator/internal/planner"
 	"github.com/mbergo/smooth-operator/internal/staging"
@@ -243,7 +244,8 @@ func (r *SmoothActionReconciler) recordPlan(ctx context.Context, sa *smoothv1.Sm
 	return version
 }
 
-// recordResult stages the result next to the plan staged as version.
+// recordResult stages the result next to the plan staged as version, plus a Helm
+// chart when the version worked in the cluster.
 func (r *SmoothActionReconciler) recordResult(ctx context.Context, sa *smoothv1.SmoothAction, version string, result *executor.ExecutionResult) {
 	if r.Staging == nil || version == "" {
 		return
@@ -252,6 +254,16 @@ func (r *SmoothActionReconciler) recordResult(ctx context.Context, sa *smoothv1.
 		logf.FromContext(ctx).Error(err, "Failed to stage result")
 		r.Recorder.Event(sa, "Warning", "StagingFailed", fmt.Sprintf("Failed to stage result: %v", err))
 	}
+	if !result.Success {
+		return
+	}
+	key, err := r.stageChart(ctx, sa, version)
+	if err != nil {
+		logf.FromContext(ctx).Error(err, "Failed to stage Helm chart")
+		r.Recorder.Event(sa, "Warning", "ChartFailed", fmt.Sprintf("Failed to stage Helm chart: %v", err))
+		return
+	}
+	r.Recorder.Event(sa, "Normal", "ChartStaged", fmt.Sprintf("Staged Helm chart at %s", key))
 }
 
 // stagePlan writes plan.json and the raw manifests for this execution to the
@@ -311,6 +323,21 @@ func (r *SmoothActionReconciler) stageResult(ctx context.Context, sa *smoothv1.S
 		return err
 	}
 	return r.Staging.Put(ctx, vbase+"result.json", doc)
+}
+
+// stageChart compiles the applied patches into a Helm chart, stores the archive
+// under the given version and returns its key.
+func (r *SmoothActionReconciler) stageChart(ctx context.Context, sa *smoothv1.SmoothAction, version string) (string, error) {
+	manifests := make([]string, 0, len(sa.Spec.Patches))
+	for _, patch := range sa.Spec.Patches {
+		manifests = append(manifests, patch.YAML)
+	}
+	file, archive, err := chart.Compile(sa.Name, version, manifests)
+	if err != nil {
+		return "", err
+	}
+	key := fmt.Sprintf("%s/%s/%s/chart/%s", sa.Namespace, sa.Name, version, file)
+	return key, r.Staging.Put(ctx, key, archive)
 }
 
 // SetupWithManager sets up the controller with the Manager.

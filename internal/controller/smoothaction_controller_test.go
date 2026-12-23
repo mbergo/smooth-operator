@@ -159,6 +159,7 @@ var _ = Describe("SmoothAction Controller", func() {
 			Expect(store.objects).To(HaveKey(base + "plan.json"))
 			Expect(store.objects).To(HaveKey(base + "result.json"))
 			Expect(store.objects).To(HaveKey(base + "manifests/00-configmap.yaml"))
+			Expect(store.objects).To(HaveKey(base + "chart/" + resourceName + "-0.1.0.tgz"))
 			Expect(string(store.objects[base+"result.json"])).To(ContainSubstring("\"success\": true"))
 		})
 	})

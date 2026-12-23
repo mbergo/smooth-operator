@@ -89,7 +89,8 @@ func (e *Executor) Execute(ctx context.Context, plan *planner.Plan) (*ExecutionR
 			if e.options.EnableRollback && backup != nil {
 				log.Info("Triggering automatic rollback due to apply failure")
 				rollbackResult := e.rollback(ctx, backup, result.AppliedResources)
-				result.RolledBack = true
+				result.RolledBack = rollbackResult.Success
+				result.Errors = append(result.Errors, rollbackResult.Errors...)
 				result.Warnings = append(result.Warnings, fmt.Sprintf("Rolled back %d resources", rollbackResult.RolledBackCount))
 			}
 
@@ -122,7 +123,8 @@ func (e *Executor) Execute(ctx context.Context, plan *planner.Plan) (*ExecutionR
 				if e.options.EnableRollback && backup != nil {
 					log.Info("Triggering automatic rollback due to rollout failure")
 					rollbackResult := e.rollback(ctx, backup, result.AppliedResources)
-					result.RolledBack = true
+					result.RolledBack = rollbackResult.Success
+					result.Errors = append(result.Errors, rollbackResult.Errors...)
 					result.Warnings = append(result.Warnings, 
 						fmt.Sprintf("Rolled back %d resources due to rollout failure", rollbackResult.RolledBackCount))
 				}
@@ -170,6 +172,7 @@ func (e *Executor) applyManifest(ctx context.Context, manifest *planner.Validate
 	}
 
 	applied := &AppliedResource{
+		APIVersion: obj.GetAPIVersion(),
 		Kind:      manifest.Kind,
 		Name:      manifest.Name,
 		Namespace: manifest.Namespace,
@@ -223,6 +226,19 @@ func (e *Executor) backupCurrentState(ctx context.Context, plan *planner.Plan) (
 	return backup, nil
 }
 
+// restore puts a backed-up object back. Applying the plan moved the live object
+// to a new resourceVersion, so the backup's own one would be a conflict.
+func (e *Executor) restore(ctx context.Context, previous *unstructured.Unstructured) error {
+	live := &unstructured.Unstructured{}
+	live.SetGroupVersionKind(previous.GroupVersionKind())
+	if err := e.client.Get(ctx, client.ObjectKeyFromObject(previous), live); err != nil {
+		return err
+	}
+	obj := previous.DeepCopy()
+	obj.SetResourceVersion(live.GetResourceVersion())
+	return e.client.Update(ctx, obj)
+}
+
 // rollback restores previous state
 func (e *Executor) rollback(ctx context.Context, backup *BackupState, applied []AppliedResource) *RollbackResult {
 	log := log.FromContext(ctx)
@@ -242,6 +258,7 @@ func (e *Executor) rollback(ctx context.Context, backup *BackupState, applied []
 		if appliedResource.Operation == "created" {
 			// Delete newly created resources
 			obj := &unstructured.Unstructured{}
+			obj.SetAPIVersion(appliedResource.APIVersion)
 			obj.SetKind(appliedResource.Kind)
 			obj.SetNamespace(appliedResource.Namespace)
 			obj.SetName(appliedResource.Name)
@@ -258,8 +275,11 @@ func (e *Executor) rollback(ctx context.Context, backup *BackupState, applied []
 			}
 		} else if appliedResource.Operation == "updated" {
 			// Restore previous state
-			if previousState, exists := backup.Resources[key]; exists {
-				err := e.client.Update(ctx, previousState)
+			if previousState, exists := backup.Resources[key]; !exists {
+				result.Errors = append(result.Errors, fmt.Sprintf("Failed to restore %s: no backup", key))
+				result.Success = false
+			} else {
+				err := e.restore(ctx, previousState)
 				if err != nil {
 					errMsg := fmt.Sprintf("Failed to restore %s: %v", key, err)
 					result.Errors = append(result.Errors, errMsg)

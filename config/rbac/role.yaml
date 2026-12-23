@@ -28,6 +28,7 @@ rules:
   - services
   verbs:
   - create
+  - delete
   - get
   - list
   - patch
@@ -39,6 +40,7 @@ rules:
   - deployments
   verbs:
   - create
+  - delete
   - get
   - list
   - patch
@@ -50,6 +52,7 @@ rules:
   - horizontalpodautoscalers
   verbs:
   - create
+  - delete
   - get
   - list
   - patch
@@ -61,13 +64,14 @@ rules:
   - ingresses
   verbs:
   - create
+  - delete
   - get
   - list
   - patch
   - update
   - watch
 - apiGroups:
-  - smooth.smooth.k8s.io
+  - smoothoperator.io
   resources:
   - chatsessions
   - smoothactions
@@ -80,14 +84,14 @@ rules:
   - update
   - watch
 - apiGroups:
-  - smooth.smooth.k8s.io
+  - smoothoperator.io
   resources:
   - chatsessions/finalizers
   - smoothactions/finalizers
   verbs:
   - update
 - apiGroups:
-  - smooth.smooth.k8s.io
+  - smoothoperator.io
   resources:
   - chatsessions/status
   - smoothactions/status

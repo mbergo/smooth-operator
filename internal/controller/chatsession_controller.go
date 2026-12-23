@@ -49,10 +49,10 @@ type ChatSessionReconciler struct {
 	Reporter   *planner.Reporter
 }
 
-// +kubebuilder:rbac:groups=smooth.smooth.k8s.io,resources=chatsessions,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=smooth.smooth.k8s.io,resources=chatsessions/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=smooth.smooth.k8s.io,resources=chatsessions/finalizers,verbs=update
-// +kubebuilder:rbac:groups=smooth.smooth.k8s.io,resources=smoothactions,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=smoothoperator.io,resources=chatsessions,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=smoothoperator.io,resources=chatsessions/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=smoothoperator.io,resources=chatsessions/finalizers,verbs=update
+// +kubebuilder:rbac:groups=smoothoperator.io,resources=smoothactions,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch

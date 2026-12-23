@@ -18,67 +18,155 @@ package controller
 
 import (
 	"context"
+	"fmt"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
 	smoothv1 "github.com/mbergo/smooth-operator/api/v1"
+	"github.com/mbergo/smooth-operator/internal/executor"
 )
 
+// configMapPatchYAML builds the YAML for a simple ConfigMap, the "simple patch"
+// used to prove the executor really applies the plan to the cluster.
+func configMapPatchYAML(name string) string {
+	return fmt.Sprintf(`apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: %s
+  namespace: default
+data:
+  hello: world
+`, name)
+}
+
+// newReconciler wires a reconciler with a real executor (backed by the envtest
+// client) and a buffered fake recorder.
+func newReconciler() *SmoothActionReconciler {
+	return &SmoothActionReconciler{
+		Client:   k8sClient,
+		Scheme:   k8sClient.Scheme(),
+		Executor: executor.NewExecutor(k8sClient, executor.DefaultExecutorOptions()),
+		Recorder: record.NewFakeRecorder(64),
+	}
+}
+
+// reconcileUntilDone drives the reconciler a few times so that the two-step
+// flow (first reconcile sets Proposed and requeues, second executes) completes.
+func reconcileUntilDone(ctx context.Context, r *SmoothActionReconciler, key types.NamespacedName) {
+	for i := 0; i < 3; i++ {
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+	}
+}
+
 var _ = Describe("SmoothAction Controller", func() {
-	Context("When reconciling a resource", func() {
-		const resourceName = "test-resource"
+	Context("When reconciling an approved action", func() {
+		const resourceName = "test-approved"
+		const cmName = "smooth-applied-cm"
 
 		ctx := context.Background()
-
-		typeNamespacedName := types.NamespacedName{
-			Name:      resourceName,
-			Namespace: "default", // TODO(user):Modify as needed
-		}
-		smoothaction := &smoothv1.SmoothAction{}
-
-		BeforeEach(func() {
-			By("creating the custom resource for the Kind SmoothAction")
-			err := k8sClient.Get(ctx, typeNamespacedName, smoothaction)
-			if err != nil && errors.IsNotFound(err) {
-				resource := &smoothv1.SmoothAction{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      resourceName,
-						Namespace: "default",
-					},
-					// TODO(user): Specify other spec details if needed.
-				}
-				Expect(k8sClient.Create(ctx, resource)).To(Succeed())
-			}
-		})
+		key := types.NamespacedName{Name: resourceName, Namespace: "default"}
 
 		AfterEach(func() {
-			// TODO(user): Cleanup logic after each test, like removing the resource instance.
-			resource := &smoothv1.SmoothAction{}
-			err := k8sClient.Get(ctx, typeNamespacedName, resource)
-			Expect(err).NotTo(HaveOccurred())
-
-			By("Cleanup the specific resource instance SmoothAction")
-			Expect(k8sClient.Delete(ctx, resource)).To(Succeed())
-		})
-		It("should successfully reconcile the resource", func() {
-			By("Reconciling the created resource")
-			controllerReconciler := &SmoothActionReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+			sa := &smoothv1.SmoothAction{}
+			if err := k8sClient.Get(ctx, key, sa); err == nil {
+				Expect(k8sClient.Delete(ctx, sa)).To(Succeed())
 			}
+			cm := &corev1.ConfigMap{}
+			if err := k8sClient.Get(ctx, types.NamespacedName{Name: cmName, Namespace: "default"}, cm); err == nil {
+				Expect(k8sClient.Delete(ctx, cm)).To(Succeed())
+			}
+		})
 
-			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
-				NamespacedName: typeNamespacedName,
-			})
-			Expect(err).NotTo(HaveOccurred())
-			// TODO(user): Add more specific assertions depending on your controller's reconciliation logic.
-			// Example: If you expect a certain status condition after reconciliation, verify it here.
+		It("applies the patch and reports Applied with empty Git info", func() {
+			By("creating an approved SmoothAction with a simple ConfigMap patch")
+			sa := &smoothv1.SmoothAction{
+				ObjectMeta: metav1.ObjectMeta{Name: resourceName, Namespace: "default"},
+				Spec: smoothv1.SmoothActionSpec{
+					ChatRef: "chat-approved",
+					Mode:    "suggest",
+					Approval: smoothv1.ApprovalInfo{
+						Required:   true,
+						ApprovedBy: "cap",
+					},
+					Patches: []smoothv1.Patch{
+						{Kind: "ConfigMap", YAML: configMapPatchYAML(cmName)},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, sa)).To(Succeed())
+
+			By("reconciling to completion")
+			reconcileUntilDone(ctx, newReconciler(), key)
+
+			By("verifying the ConfigMap was actually created in the cluster")
+			cm := &corev1.ConfigMap{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: cmName, Namespace: "default"}, cm)).To(Succeed())
+			Expect(cm.Data).To(HaveKeyWithValue("hello", "world"))
+
+			By("verifying the status is Applied with no fabricated Git info")
+			updated := &smoothv1.SmoothAction{}
+			Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
+			Expect(updated.Status.State).To(Equal("Applied"))
+			Expect(updated.Status.Git).To(Equal(smoothv1.GitInfo{}))
+		})
+	})
+
+	Context("When reconciling an unapproved action", func() {
+		const resourceName = "test-unapproved"
+		const cmName = "smooth-unapplied-cm"
+
+		ctx := context.Background()
+		key := types.NamespacedName{Name: resourceName, Namespace: "default"}
+
+		AfterEach(func() {
+			sa := &smoothv1.SmoothAction{}
+			if err := k8sClient.Get(ctx, key, sa); err == nil {
+				Expect(k8sClient.Delete(ctx, sa)).To(Succeed())
+			}
+			cm := &corev1.ConfigMap{}
+			if err := k8sClient.Get(ctx, types.NamespacedName{Name: cmName, Namespace: "default"}, cm); err == nil {
+				Expect(k8sClient.Delete(ctx, cm)).To(Succeed())
+			}
+		})
+
+		It("does not apply the patch and stays Proposed", func() {
+			By("creating a SmoothAction that requires approval but has none")
+			sa := &smoothv1.SmoothAction{
+				ObjectMeta: metav1.ObjectMeta{Name: resourceName, Namespace: "default"},
+				Spec: smoothv1.SmoothActionSpec{
+					ChatRef: "chat-unapproved",
+					Mode:    "suggest",
+					Approval: smoothv1.ApprovalInfo{
+						Required:   true,
+						ApprovedBy: "",
+					},
+					Patches: []smoothv1.Patch{
+						{Kind: "ConfigMap", YAML: configMapPatchYAML(cmName)},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, sa)).To(Succeed())
+
+			By("reconciling")
+			reconcileUntilDone(ctx, newReconciler(), key)
+
+			By("verifying the ConfigMap was NOT created")
+			cm := &corev1.ConfigMap{}
+			err := k8sClient.Get(ctx, types.NamespacedName{Name: cmName, Namespace: "default"}, cm)
+			Expect(errors.IsNotFound(err)).To(BeTrue())
+
+			By("verifying the action is still waiting for approval, not Applied")
+			updated := &smoothv1.SmoothAction{}
+			Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
+			Expect(updated.Status.State).To(Equal("Proposed"))
 		})
 	})
 })

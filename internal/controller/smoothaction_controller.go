@@ -31,6 +31,7 @@ import (
 
 	smoothv1 "github.com/mbergo/smooth-operator/api/v1"
 	"github.com/mbergo/smooth-operator/internal/executor"
+	"github.com/mbergo/smooth-operator/internal/planner"
 )
 
 // SmoothActionReconciler reconciles a SmoothAction object
@@ -129,32 +130,76 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 		log.Info("Executing SmoothAction", "mode", smoothAction.Spec.Mode)
 
-		// Phase 6: Update status with execution progress
-		smoothAction.Status.State = "Applied"
-		smoothAction.Status.AppliedAt = metav1.Now().Format(time.RFC3339)
-
-		// Phase 6: Add Git information (simulated for now)
-		// TODO: Integrate with GitOps agent for real Git operations
-		smoothAction.Status.Git = smoothv1.GitInfo{
-			Commit: "abc123def456", // Will come from GitOps agent
-			Branch: fmt.Sprintf("smooth/%s", smoothAction.Spec.ChatRef),
-			PRURL:  fmt.Sprintf("https://github.com/example/repo/pull/new/smooth/%s", smoothAction.Spec.ChatRef),
+		// Build an execution plan from the approved patches. Each patch's YAML is
+		// parsed and validated (and tagged new/update) by the planner's validator,
+		// which is the same path the real planning flow uses.
+		plan := &planner.Plan{Manifests: []planner.ValidatedManifest{}}
+		validator := planner.NewManifestValidator(r.Client)
+		planErrors := []string{}
+		for i, patch := range smoothAction.Spec.Patches {
+			manifest, verr := validator.ValidateYAML(ctx, patch.YAML)
+			if verr != nil {
+				planErrors = append(planErrors,
+					fmt.Sprintf("patch %d (%s): %v", i, patch.Kind, verr))
+				continue
+			}
+			plan.Manifests = append(plan.Manifests, *manifest)
 		}
 
-		// Phase 6: Clear any previous errors
-		smoothAction.Status.Errors = []string{}
+		// A patch that will not parse or validate stops execution before the
+		// cluster is touched.
+		if len(planErrors) > 0 {
+			smoothAction.Status.State = "Error"
+			smoothAction.Status.Errors = planErrors
+			r.Recorder.Event(smoothAction, "Warning", "Error",
+				fmt.Sprintf("Failed to build plan: %d error(s)", len(planErrors)))
+			if err := r.Status().Update(ctx, smoothAction); err != nil {
+				log.Error(err, "Failed to update status to Error")
+				return ctrl.Result{}, err
+			}
+			return ctrl.Result{}, nil
+		}
 
-		r.Recorder.Event(smoothAction, "Normal", "Applied",
-			fmt.Sprintf("Successfully applied %d manifests", len(smoothAction.Spec.Patches)))
+		// Apply the plan through the executor and record the real outcome.
+		result, err := r.Executor.Execute(ctx, plan)
+		if err != nil {
+			smoothAction.Status.State = "Error"
+			smoothAction.Status.Errors = []string{err.Error()}
+			r.Recorder.Event(smoothAction, "Warning", "Error",
+				fmt.Sprintf("Execution failed: %v", err))
+			if uerr := r.Status().Update(ctx, smoothAction); uerr != nil {
+				log.Error(uerr, "Failed to update status to Error")
+				return ctrl.Result{}, uerr
+			}
+			return ctrl.Result{}, nil
+		}
 
-		log.Info("SmoothAction executed successfully",
-			"commit", smoothAction.Status.Git.Commit,
-			"branch", smoothAction.Status.Git.Branch,
-			"prURL", smoothAction.Status.Git.PRURL,
-		)
+		smoothAction.Status.AppliedAt = metav1.Now().Format(time.RFC3339)
+		smoothAction.Status.Errors = result.Errors
+
+		// Status.Git is intentionally left empty here; real Git information will
+		// come from the GitOps agent, not from this controller.
+		switch {
+		case result.Success:
+			smoothAction.Status.State = "Applied"
+			r.Recorder.Event(smoothAction, "Normal", "Applied",
+				fmt.Sprintf("Successfully applied %d manifest(s)", len(result.AppliedResources)))
+			log.Info("SmoothAction applied",
+				"manifests", len(result.AppliedResources))
+		case result.RolledBack:
+			smoothAction.Status.State = "RolledBack"
+			r.Recorder.Event(smoothAction, "Warning", "RolledBack",
+				fmt.Sprintf("Execution failed and was rolled back: %d error(s)", len(result.Errors)))
+			log.Info("SmoothAction rolled back", "errors", result.Errors)
+		default:
+			smoothAction.Status.State = "Error"
+			r.Recorder.Event(smoothAction, "Warning", "Error",
+				fmt.Sprintf("Execution failed: %d error(s)", len(result.Errors)))
+			log.Info("SmoothAction errored", "errors", result.Errors)
+		}
 
 		if err := r.Status().Update(ctx, smoothAction); err != nil {
-			log.Error(err, "Failed to update status to Applied")
+			log.Error(err, "Failed to update status after execution")
 			return ctrl.Result{}, err
 		}
 

@@ -30,3 +30,6 @@ go.work
 .env
 .env.local
 kubeconfig-*.yaml
+
+# local credentials, never commit
+password.txt

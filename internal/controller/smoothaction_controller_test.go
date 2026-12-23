@@ -94,8 +94,11 @@ func (f *fakeStagingStore) ChildPrefixes(_ context.Context, prefix string) ([]st
 type fakePublisher struct {
 	calls     []chartpr.Change
 	failTimes int
+	err       error // what a failure returns
 	onPublish func()
 }
+
+var errGitDown = fmt.Errorf("git server is down")
 
 func (f *fakePublisher) Publish(_ context.Context, c chartpr.Change) (*chartpr.Result, error) {
 	f.calls = append(f.calls, c)
@@ -103,7 +106,10 @@ func (f *fakePublisher) Publish(_ context.Context, c chartpr.Change) (*chartpr.R
 		f.onPublish()
 	}
 	if len(f.calls) <= f.failTimes {
-		return nil, fmt.Errorf("git server is down")
+		if f.err != nil {
+			return nil, f.err
+		}
+		return nil, errGitDown
 	}
 	return &chartpr.Result{Branch: "smooth/" + c.Version, Commit: "abc"}, nil
 }
@@ -603,8 +609,10 @@ spec:
 				}},
 			}
 			for range 4 {
-				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
-				Expect(err).NotTo(HaveOccurred())
+				// A failed push is returned so that the controller tries again later.
+				if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key}); err != nil {
+					Expect(err).To(MatchError(errGitDown))
+				}
 			}
 			got := &smoothv1.SmoothAction{}
 			Expect(k8sClient.Get(ctx, key, got)).To(Succeed())
@@ -633,11 +641,23 @@ spec:
 			Expect(events).To(ContainSubstring("ChartProposed"))
 		})
 
-		It("keeps the action Applied when Git fails", func() {
+		It("keeps the action Applied and the chart queued while Git is down", func() {
 			got, events := execute(&fakePublisher{failTimes: 100}, configMap)
 			Expect(got.Status.Git).To(Equal(smoothv1.GitInfo{}))
 			Expect(got.Status.Errors).To(BeEmpty())
 			Expect(events).To(ContainSubstring("ChartNotProposed"))
+			queued := meta.FindStatusCondition(got.Status.Conditions, conditionChartProposed)
+			Expect(queued.Reason).To(Equal(reasonPending))
+			Expect(queued.Message).To(HavePrefix("default/" + name + "/v1/chart/"))
+		})
+
+		It("gives up when the branch already holds something else", func() {
+			charts := &fakePublisher{failTimes: 100, err: chartpr.ErrConflict}
+			got, events := execute(charts, configMap)
+			Expect(charts.calls).To(HaveLen(1))
+			Expect(events).To(ContainSubstring("ChartNotProposed"))
+			failed := meta.FindStatusCondition(got.Status.Conditions, conditionChartProposed)
+			Expect(failed.Reason).To(Equal(reasonFailed))
 		})
 
 		It("never pushes a Secret", func() {

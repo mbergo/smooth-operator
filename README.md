@@ -243,13 +243,16 @@ The operator holds an SSH key that works on one repository, not a GitHub token. 
              GH_REPO: ${{ github.repository }}
              BRANCH: ${{ github.ref_name }}
              MESSAGE: ${{ github.event.head_commit.message }}
+             BASE: ${{ vars.CHARTS_BASE_BRANCH || 'main' }}
            run: |
-             open=$(gh pr list --head "$BRANCH" --base main --state open --json number --jq length)
+             open=$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number --jq length)
              if [ "$open" != 0 ]; then exit 0; fi
              title=$(printf '%s\n' "$MESSAGE" | head -n 1)
              printf '%s\n' "$MESSAGE" | tail -n +2 > body.md
-             gh pr create --head "$BRANCH" --base main --title "$title" --body-file body.md
+             gh pr create --head "$BRANCH" --base "$BASE" --title "$title" --body-file body.md
    ```
+
+   If you set `CHARTS_BASE_BRANCH` on the operator, add a repository variable with the same name and value to the charts repository.
 
 4. Give the operator the key. Set `CHARTS_REPO` in this same step, because the operator does not start if it has the URL but no key or no bucket:
 
@@ -276,7 +279,7 @@ The operator holds an SSH key that works on one repository, not a GitHub token. 
      --patch-file charts-patch.yaml
    ```
 
-After an action is applied, its branch and commit are in `status.git`. If the push fails, the action stays `Applied` and a `ChartNotProposed` event says why. If the operator restarts before the push, it pushes the chart when it comes back.
+After an action is applied, its branch and commit are in `status.git`. If the push fails, the action stays `Applied`, a `ChartNotProposed` event says why, and the operator tries again with growing pauses, also after a restart. It gives up only if the chart's branch already holds something else or the chart is gone from the bucket. If the operator stops while an action is still running, the action ends in `Error` and no chart is proposed.
 
 ## Limits to know before you rely on it
 

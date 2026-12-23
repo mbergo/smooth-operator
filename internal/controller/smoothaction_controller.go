@@ -420,32 +420,22 @@ func (r *SmoothActionReconciler) queueChart(sa *smoothv1.SmoothAction, key strin
 }
 
 // publishChart proposes a queued chart in the charts repository and records the
-// branch and commit. A failure is reported as an event: the action itself worked.
-// Running it twice for the same chart is harmless.
+// branch and commit. A failure never changes the outcome of the action: it is
+// reported as an event and returned, with the chart still queued, so that the
+// controller tries again later. Running it twice for one chart is harmless.
 func (r *SmoothActionReconciler) publishChart(ctx context.Context, sa *smoothv1.SmoothAction) error {
 	queued := meta.FindStatusCondition(sa.Status.Conditions, conditionChartProposed)
 	if r.Charts == nil || r.Staging == nil || queued == nil || queued.Reason != reasonPending {
 		return nil
 	}
-	key := queued.Message
-	version, _, _ := strings.Cut(strings.TrimPrefix(key, sa.Namespace+"/"+sa.Name+"/"), "/")
-
-	var pushed *chartpr.Result
-	err := retryStaging(ctx, func() error {
-		archive, err := r.Staging.Get(ctx, key)
-		if err != nil {
-			return fmt.Errorf("reading the staged chart: %w", err)
-		}
-		pushed, err = r.Charts.Publish(ctx, chartpr.Change{
-			Namespace: sa.Namespace, Name: sa.Name, Version: version, Archive: archive,
-		})
-		if errors.Is(err, chartpr.ErrNoChange) {
-			return nil
+	pushed, err := r.pushChart(ctx, sa, queued.Message)
+	permanent := errors.Is(err, chartpr.ErrConflict) || errors.Is(err, staging.ErrNotFound)
+	if err != nil && !permanent {
+		if ctx.Err() == nil { // otherwise the operator is stopping
+			r.Recorder.Event(sa, "Warning", "ChartNotProposed",
+				fmt.Sprintf("Failed to push the chart to Git, will try again: %v", err))
 		}
 		return err
-	})
-	if err != nil && ctx.Err() != nil {
-		return err // the operator is stopping: leave the chart queued
 	}
 
 	before := sa.DeepCopy()
@@ -466,6 +456,23 @@ func (r *SmoothActionReconciler) publishChart(ctx context.Context, sa *smoothv1.
 		r.Recorder.Event(sa, "Normal", "ChartProposed", message)
 	}
 	return r.saveOutcome(ctx, sa, before)
+}
+
+// pushChart pushes the staged chart at key. It returns nil when the charts
+// repository already has it.
+func (r *SmoothActionReconciler) pushChart(ctx context.Context, sa *smoothv1.SmoothAction, key string) (*chartpr.Result, error) {
+	version, _, _ := strings.Cut(strings.TrimPrefix(key, sa.Namespace+"/"+sa.Name+"/"), "/")
+	archive, err := r.Staging.Get(ctx, key)
+	if err != nil {
+		return nil, fmt.Errorf("reading the staged chart: %w", err)
+	}
+	pushed, err := r.Charts.Publish(ctx, chartpr.Change{
+		Namespace: sa.Namespace, Name: sa.Name, Version: version, Archive: archive,
+	})
+	if errors.Is(err, chartpr.ErrNoChange) {
+		return nil, nil
+	}
+	return pushed, err
 }
 
 func setChartCondition(sa *smoothv1.SmoothAction, status metav1.ConditionStatus, reason, message string) {

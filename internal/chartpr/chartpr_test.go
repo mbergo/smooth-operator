@@ -18,11 +18,16 @@ package chartpr
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/go-git/go-git/v5/plumbing/transport/ssh"
+	gossh "golang.org/x/crypto/ssh"
 
 	"github.com/mbergo/smooth-operator/internal/chart"
 )
@@ -87,7 +92,7 @@ func TestPublish(t *testing.T) {
 	if err != nil || again.Commit != got.Commit {
 		t.Fatalf("publishing again: %+v, %v; want commit %s", again, err, got.Commit)
 	}
-	if _, err := p.Publish(ctx, change(t, "v1", "other")); err == nil || !strings.Contains(err.Error(), "already exists with other content") {
+	if _, err := p.Publish(ctx, change(t, "v1", "other")); !errors.Is(err, ErrConflict) {
 		t.Fatalf("got %v, want a branch conflict", err)
 	}
 	if now := run(t, remote, "rev-parse", got.Branch); now != got.Commit {
@@ -126,6 +131,35 @@ func TestPublishAgainAfterBaseMoved(t *testing.T) {
 	again, err := p.Publish(context.Background(), first)
 	if err != nil || again.Commit != got.Commit {
 		t.Fatalf("got %+v, %v; want commit %s", again, err, got.Commit)
+	}
+}
+
+// A server that accepts the connection and then says nothing must not hold the
+// caller past the deadline.
+func TestPublishStopsWaitingForASilentServer(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+	auth := &ssh.Password{User: "git", Password: "x"}
+	auth.HostKeyCallback = gossh.InsecureIgnoreHostKey() //nolint:gosec // the server never answers
+	p := &Publisher{URL: "ssh://git@" + l.Addr().String() + "/charts.git", Auth: auth}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Publish(ctx, change(t, "v1", "a"))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("got %v, want DeadlineExceeded", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Publish is still waiting after its deadline")
 	}
 }
 

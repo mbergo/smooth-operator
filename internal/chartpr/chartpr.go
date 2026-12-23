@@ -48,6 +48,10 @@ const (
 // ErrNoChange means the base branch already holds this exact chart.
 var ErrNoChange = errors.New("the chart is already in the base branch")
 
+// ErrConflict means the chart's branch holds something else. Trying again does
+// not help.
+var ErrConflict = errors.New("the branch already exists with other content")
+
 // Change is one chart version to propose.
 type Change struct {
 	Namespace string
@@ -112,6 +116,26 @@ func (p *Publisher) Publish(ctx context.Context, c Change) (*Result, error) {
 	ctx, cancel := context.WithTimeout(ctx, publishTimeout)
 	defer cancel()
 
+	type outcome struct {
+		result *Result
+		err    error
+	}
+	// go-git ignores ctx during the SSH handshake, so a silent server would block
+	// the caller. An abandoned attempt cannot push: its context is already done.
+	done := make(chan outcome, 1)
+	go func() {
+		result, err := p.publish(ctx, c)
+		done <- outcome{result, err}
+	}()
+	select {
+	case o := <-done:
+		return o.result, o.err
+	case <-ctx.Done():
+		return nil, fmt.Errorf("publishing the chart: %w", ctx.Err())
+	}
+}
+
+func (p *Publisher) publish(ctx context.Context, c Change) (*Result, error) {
 	base := p.Base
 	if base == "" {
 		base = defaultBase
@@ -146,12 +170,19 @@ func (p *Publisher) Publish(ctx context.Context, c Change) (*Result, error) {
 		return nil, err
 	}
 	if !existing.IsZero() {
-		if same, err := sameChart(repo, existing, commit, dir); err != nil || !same {
-			return nil, errors.Join(fmt.Errorf("branch %s already exists with other content", branch), err)
+		same, err := sameChart(repo, existing, commit, dir)
+		if err != nil {
+			return nil, err
+		}
+		if !same {
+			return nil, fmt.Errorf("%s: %w", branch, ErrConflict)
 		}
 		return &Result{Branch: branch, Commit: existing.String()}, nil
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	spec := config.RefSpec(fmt.Sprintf("%s:%s", head.Name(), plumbing.NewBranchReferenceName(branch)))
 	err = repo.PushContext(ctx, &git.PushOptions{RemoteName: remoteName, Auth: p.Auth, RefSpecs: []config.RefSpec{spec}})
 	if err != nil {

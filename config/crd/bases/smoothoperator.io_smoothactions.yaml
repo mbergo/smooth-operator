@@ -227,10 +227,17 @@ spec:
                     description: PRURL is the URL of the pull request created
                     type: string
                 type: object
+              observedGeneration:
+                description: |-
+                  ObservedGeneration is the generation of the spec that was executed. When it
+                  is lower than metadata.generation, the current spec was never run.
+                format: int64
+                type: integer
               state:
                 description: State represents the current state of the action
                 enum:
                 - Proposed
+                - Executing
                 - Applied
                 - RolledBack
                 - Declined

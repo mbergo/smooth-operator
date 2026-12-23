@@ -22,7 +22,9 @@ import (
 	"time"
 
 	"github.com/mbergo/smooth-operator/internal/planner"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -62,13 +64,6 @@ func (e *Executor) Execute(ctx context.Context, plan *planner.Plan) (*ExecutionR
 		RolledBack:       false,
 	}
 
-	// Backup current state for potential rollback
-	backup, err := e.backupCurrentState(ctx, plan)
-	if err != nil {
-		log.Error(err, "Failed to backup current state")
-		result.Warnings = append(result.Warnings, fmt.Sprintf("Backup failed: %v", err))
-	}
-
 	// Apply each manifest
 	for i, manifest := range plan.Manifests {
 		log.Info("Applying manifest",
@@ -86,9 +81,9 @@ func (e *Executor) Execute(ctx context.Context, plan *planner.Plan) (*ExecutionR
 			log.Error(err, "Manifest application failed")
 
 			// Rollback if enabled
-			if e.options.EnableRollback && backup != nil {
+			if e.options.EnableRollback {
 				log.Info("Triggering automatic rollback due to apply failure")
-				rollbackResult := e.rollback(ctx, backup, result.AppliedResources)
+				rollbackResult := e.rollback(ctx, result.AppliedResources)
 				result.RolledBack = rollbackResult.Success
 				result.Errors = append(result.Errors, rollbackResult.Errors...)
 				result.Warnings = append(result.Warnings, fmt.Sprintf("Rolled back %d resources", rollbackResult.RolledBackCount))
@@ -120,9 +115,9 @@ func (e *Executor) Execute(ctx context.Context, plan *planner.Plan) (*ExecutionR
 					fmt.Sprintf("Rollout failed for %s: %s", rollout.DeploymentName, rollout.State))
 
 				// Trigger rollback
-				if e.options.EnableRollback && backup != nil {
+				if e.options.EnableRollback {
 					log.Info("Triggering automatic rollback due to rollout failure")
-					rollbackResult := e.rollback(ctx, backup, result.AppliedResources)
+					rollbackResult := e.rollback(ctx, result.AppliedResources)
 					result.RolledBack = rollbackResult.Success
 					result.Errors = append(result.Errors, rollbackResult.Errors...)
 					result.Warnings = append(result.Warnings, 
@@ -146,38 +141,51 @@ func (e *Executor) Execute(ctx context.Context, plan *planner.Plan) (*ExecutionR
 	return result, nil
 }
 
-// applyManifest applies a single manifest using server-side apply
+// applyManifest creates the resource, or updates it with server-side apply. It
+// keeps the object as it was before and after, which is what a rollback needs.
 func (e *Executor) applyManifest(ctx context.Context, manifest *planner.ValidatedManifest) (*AppliedResource, error) {
 	log := log.FromContext(ctx)
 
-	obj := manifest.Object.DeepCopy()
-
+	var before, obj *unstructured.Unstructured
 	var operation string
-	var err error
 
-	if manifest.IsNew {
-		// Create new resource
-		operation = "created"
-		err = e.client.Create(ctx, obj)
-	} else {
-		// Update existing resource using server-side apply
+	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		obj = manifest.Object.DeepCopy()
+		before, operation = nil, "created"
+		if !manifest.IsNew {
+			current := &unstructured.Unstructured{}
+			current.SetGroupVersionKind(obj.GroupVersionKind())
+			err := e.client.Get(ctx, client.ObjectKeyFromObject(obj), current)
+			if err == nil {
+				before = current
+			} else if !apierrors.IsNotFound(err) {
+				return err
+			}
+		}
+		if before == nil {
+			return e.client.Create(ctx, obj)
+		}
 		operation = "updated"
-		err = e.client.Patch(ctx, obj, client.Apply, 
+		// Pinning the version guarantees that nobody changed the resource between
+		// the copy above and this write.
+		obj.SetResourceVersion(before.GetResourceVersion())
+		return e.client.Patch(ctx, obj, client.Apply,
 			client.ForceOwnership,
 			client.FieldOwner("smooth-operator"))
-	}
-
+	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to %s %s/%s: %w", operation, manifest.Kind, manifest.Name, err)
+		return nil, fmt.Errorf("%s/%s was not %s: %w", manifest.Kind, manifest.Name, operation, err)
 	}
 
 	applied := &AppliedResource{
 		APIVersion: obj.GetAPIVersion(),
-		Kind:      manifest.Kind,
-		Name:      manifest.Name,
-		Namespace: manifest.Namespace,
-		Operation: operation,
-		AppliedAt: time.Now(),
+		Kind:       manifest.Kind,
+		Name:       manifest.Name,
+		Namespace:  manifest.Namespace,
+		Operation:  operation,
+		AppliedAt:  time.Now(),
+		before:     before,
+		after:      obj,
 	}
 
 	log.Info("Manifest applied successfully",
@@ -188,120 +196,3 @@ func (e *Executor) applyManifest(ctx context.Context, manifest *planner.Validate
 
 	return applied, nil
 }
-
-// backupCurrentState captures current state for potential rollback
-func (e *Executor) backupCurrentState(ctx context.Context, plan *planner.Plan) (*BackupState, error) {
-	log := log.FromContext(ctx)
-
-	backup := &BackupState{
-		Resources: make(map[string]*unstructured.Unstructured),
-		CreatedAt: time.Now(),
-	}
-
-	for _, manifest := range plan.Manifests {
-		if manifest.IsNew {
-			// No backup needed for new resources
-			continue
-		}
-
-		// Fetch current state
-		existing := &unstructured.Unstructured{}
-		existing.SetGroupVersionKind(manifest.Object.GroupVersionKind())
-
-		err := e.client.Get(ctx, client.ObjectKey{
-			Namespace: manifest.Namespace,
-			Name:      manifest.Name,
-		}, existing)
-
-		if err != nil {
-			log.Error(err, "Failed to backup resource", "kind", manifest.Kind, "name", manifest.Name)
-			continue
-		}
-
-		key := fmt.Sprintf("%s/%s/%s", manifest.Kind, manifest.Namespace, manifest.Name)
-		backup.Resources[key] = existing.DeepCopy()
-	}
-
-	log.Info("Backup created", "resources", len(backup.Resources))
-	return backup, nil
-}
-
-// restore puts a backed-up object back. Applying the plan moved the live object
-// to a new resourceVersion, so the backup's own one would be a conflict.
-func (e *Executor) restore(ctx context.Context, previous *unstructured.Unstructured) error {
-	live := &unstructured.Unstructured{}
-	live.SetGroupVersionKind(previous.GroupVersionKind())
-	if err := e.client.Get(ctx, client.ObjectKeyFromObject(previous), live); err != nil {
-		return err
-	}
-	obj := previous.DeepCopy()
-	obj.SetResourceVersion(live.GetResourceVersion())
-	return e.client.Update(ctx, obj)
-}
-
-// rollback restores previous state
-func (e *Executor) rollback(ctx context.Context, backup *BackupState, applied []AppliedResource) *RollbackResult {
-	log := log.FromContext(ctx)
-	startTime := time.Now()
-
-	log.Info("Performing rollback", "backupResources", len(backup.Resources), "appliedResources", len(applied))
-
-	result := &RollbackResult{
-		Success:         true,
-		RolledBackCount: 0,
-		Errors:          []string{},
-	}
-
-	for _, appliedResource := range applied {
-		key := fmt.Sprintf("%s/%s/%s", appliedResource.Kind, appliedResource.Namespace, appliedResource.Name)
-
-		if appliedResource.Operation == "created" {
-			// Delete newly created resources
-			obj := &unstructured.Unstructured{}
-			obj.SetAPIVersion(appliedResource.APIVersion)
-			obj.SetKind(appliedResource.Kind)
-			obj.SetNamespace(appliedResource.Namespace)
-			obj.SetName(appliedResource.Name)
-
-			err := e.client.Delete(ctx, obj)
-			if err != nil {
-				errMsg := fmt.Sprintf("Failed to delete %s: %v", key, err)
-				result.Errors = append(result.Errors, errMsg)
-				result.Success = false
-				log.Error(err, "Rollback delete failed", "resource", key)
-			} else {
-				result.RolledBackCount++
-				log.Info("Rolled back (deleted)", "resource", key)
-			}
-		} else if appliedResource.Operation == "updated" {
-			// Restore previous state
-			if previousState, exists := backup.Resources[key]; !exists {
-				result.Errors = append(result.Errors, fmt.Sprintf("Failed to restore %s: no backup", key))
-				result.Success = false
-			} else {
-				err := e.restore(ctx, previousState)
-				if err != nil {
-					errMsg := fmt.Sprintf("Failed to restore %s: %v", key, err)
-					result.Errors = append(result.Errors, errMsg)
-					result.Success = false
-					log.Error(err, "Rollback restore failed", "resource", key)
-				} else {
-					result.RolledBackCount++
-					log.Info("Rolled back (restored)", "resource", key)
-				}
-			}
-		}
-	}
-
-	result.RollbackTime = time.Since(startTime)
-
-	log.Info("Rollback complete",
-		"success", result.Success,
-		"rolledBack", result.RolledBackCount,
-		"errors", len(result.Errors),
-		"duration", result.RollbackTime.String(),
-	)
-
-	return result
-}
-

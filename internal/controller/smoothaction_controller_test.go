@@ -27,6 +27,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
@@ -103,6 +104,18 @@ type hookStore struct {
 func (h *hookStore) Put(ctx context.Context, key string, data []byte) error {
 	h.onPut(key)
 	return h.fakeStagingStore.Put(ctx, key, data)
+}
+
+// createHookClient runs onCreate before every Create, to change the cluster in
+// the middle of an execution.
+type createHookClient struct {
+	client.Client
+	onCreate func(obj client.Object)
+}
+
+func (c *createHookClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	c.onCreate(obj)
+	return c.Client.Create(ctx, obj, opts...)
 }
 
 // configMapPatchYAML builds the YAML for a simple ConfigMap, the "simple patch"
@@ -352,6 +365,154 @@ spec:
 			Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
 			Expect(updated.Status.State).To(Equal("Applied"))
 			Expect(store.objects).NotTo(HaveKey("default/test-once/v2/plan.json"))
+		})
+
+		It("does not run again after the operator dies half way", func() {
+			store := &hookStore{fakeStagingStore: newFakeStagingStore()}
+			store.onPut = func(k string) {
+				if strings.HasSuffix(k, "result.json") {
+					panic("operator died")
+				}
+			}
+			r := newReconciler()
+			r.Staging = store
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(func() { _, _ = r.Reconcile(ctx, reconcile.Request{NamespacedName: key}) }).To(Panic())
+
+			By("removing what was applied, so that a second run would be visible")
+			cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "smooth-once-cm", Namespace: "default"}}
+			Expect(k8sClient.Delete(ctx, cm)).To(Succeed())
+
+			restarted := newReconciler()
+			restarted.Staging = store.fakeStagingStore
+			reconcileUntilDone(ctx, restarted, key)
+
+			updated := &smoothv1.SmoothAction{}
+			Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
+			Expect(updated.Status.State).To(Equal("Error"))
+			Expect(updated.Status.Errors).To(ContainElement(ContainSubstring("interrupted")))
+			Expect(errors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(cm), cm))).To(BeTrue())
+			Expect(store.objects).NotTo(HaveKey("default/test-once/v2/plan.json"))
+		})
+
+		It("says so when the patches were replaced while it ran", func() {
+			store := &hookStore{fakeStagingStore: newFakeStagingStore()}
+			store.onPut = func(k string) {
+				if !strings.HasSuffix(k, "plan.json") {
+					return
+				}
+				sa := &smoothv1.SmoothAction{}
+				Expect(k8sClient.Get(ctx, key, sa)).To(Succeed())
+				sa.Spec.Patches[0].YAML = configMapPatchYAML("smooth-late-cm")
+				Expect(k8sClient.Update(ctx, sa)).To(Succeed())
+			}
+			r := newReconciler()
+			r.Staging = store
+			reconcileUntilDone(ctx, r, key)
+
+			updated := &smoothv1.SmoothAction{}
+			Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
+			Expect(updated.Status.State).To(Equal("Applied"))
+			Expect(updated.Status.ObservedGeneration).To(Equal(int64(1)))
+			Expect(updated.Generation).To(Equal(int64(2)))
+			Expect(meta.IsStatusConditionFalse(updated.Status.Conditions, "SpecExecuted")).To(BeTrue())
+			late := types.NamespacedName{Name: "smooth-late-cm", Namespace: "default"}
+			Expect(errors.IsNotFound(k8sClient.Get(ctx, late, &corev1.ConfigMap{}))).To(BeTrue(),
+				"the new patch was never approved")
+		})
+	})
+
+	Context("When someone else changes a resource before the rollback", func() {
+		ctx := context.Background()
+		key := types.NamespacedName{Name: "test-shared", Namespace: "default"}
+		oldKey := types.NamespacedName{Name: "smooth-shared-cm", Namespace: "default"}
+		newKey := types.NamespacedName{Name: "smooth-new-cm", Namespace: "default"}
+
+		// run executes an action that updates oldKey, creates newKey and then
+		// fails; meanwhile runs just before the failure.
+		run := func(meanwhile func()) *smoothv1.SmoothAction {
+			Expect(k8sClient.Create(ctx, &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: oldKey.Name, Namespace: oldKey.Namespace},
+				Data:       map[string]string{"hello": "before"},
+			})).To(Succeed())
+			sa := &smoothv1.SmoothAction{
+				ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
+				Spec: smoothv1.SmoothActionSpec{
+					ChatRef:  "chat-shared",
+					Mode:     "suggest",
+					Approval: smoothv1.ApprovalInfo{Required: true, ApprovedBy: "cap"},
+					Patches: []smoothv1.Patch{
+						{Kind: "ConfigMap", YAML: configMapPatchYAML(oldKey.Name)},
+						{Kind: "ConfigMap", YAML: configMapPatchYAML(newKey.Name)},
+						{Kind: "ConfigMap", YAML: strings.Replace(configMapPatchYAML("smooth-nowhere"),
+							"namespace: default", "namespace: does-not-exist", 1)},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, sa)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(k8sClient.Delete(ctx, sa)).To(Succeed())
+				for _, k := range []types.NamespacedName{oldKey, newKey} {
+					cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: k.Name, Namespace: k.Namespace}}
+					Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, cm))).To(Succeed())
+				}
+			})
+			r := newReconciler()
+			r.Executor = executor.NewExecutor(&createHookClient{Client: k8sClient, onCreate: func(obj client.Object) {
+				if obj.GetName() == "smooth-nowhere" {
+					meanwhile()
+				}
+			}}, executor.DefaultExecutorOptions())
+			reconcileUntilDone(ctx, r, key)
+			updated := &smoothv1.SmoothAction{}
+			Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
+			return updated
+		}
+		set := func(k types.NamespacedName, field, value string) {
+			cm := &corev1.ConfigMap{}
+			Expect(k8sClient.Get(ctx, k, cm)).To(Succeed())
+			cm.Data[field] = value
+			Expect(k8sClient.Update(ctx, cm)).To(Succeed())
+		}
+		data := func(k types.NamespacedName) map[string]string {
+			cm := &corev1.ConfigMap{}
+			Expect(k8sClient.Get(ctx, k, cm)).To(Succeed())
+			return cm.Data
+		}
+
+		It("undoes its own fields and keeps the others", func() {
+			sa := run(func() { set(oldKey, "theirs", "kept") })
+			Expect(sa.Status.State).To(Equal("RolledBack"))
+			Expect(data(oldKey)).To(Equal(map[string]string{"hello": "before", "theirs": "kept"}))
+			Expect(errors.IsNotFound(k8sClient.Get(ctx, newKey, &corev1.ConfigMap{}))).To(BeTrue())
+		})
+
+		It("leaves a field they changed too, and does not claim a rollback", func() {
+			sa := run(func() { set(oldKey, "hello", "theirs") })
+			Expect(sa.Status.State).To(Equal("Error"))
+			Expect(sa.Status.Errors).To(ContainElement(ContainSubstring("data.hello")))
+			Expect(data(oldKey)).To(Equal(map[string]string{"hello": "theirs"}))
+		})
+
+		It("does not delete a created resource that they edited", func() {
+			sa := run(func() { set(newKey, "theirs", "kept") })
+			Expect(sa.Status.State).To(Equal("Error"))
+			Expect(data(newKey)).To(HaveKeyWithValue("theirs", "kept"))
+		})
+
+		It("does not delete a replacement with the same name", func() {
+			sa := run(func() {
+				cm := &corev1.ConfigMap{}
+				Expect(k8sClient.Get(ctx, newKey, cm)).To(Succeed())
+				Expect(k8sClient.Delete(ctx, cm)).To(Succeed())
+				Expect(k8sClient.Create(ctx, &corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{Name: newKey.Name, Namespace: newKey.Namespace},
+					Data:       cm.Data,
+				})).To(Succeed())
+			})
+			Expect(sa.Status.State).To(Equal("Error"))
+			Expect(data(newKey)).To(HaveKeyWithValue("hello", "world"))
 		})
 	})
 

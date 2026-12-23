@@ -24,6 +24,7 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
@@ -43,6 +44,14 @@ import (
 var stagingRetryDelay = time.Second
 
 const stagingAttempts = 3
+
+const (
+	// stateExecuting is the state of an action from its claim to its outcome.
+	stateExecuting = "Executing"
+	stateError     = "Error"
+	// conditionSpecExecuted is False when the current spec is not what was run.
+	conditionSpecExecuted = "SpecExecuted"
+)
 
 // retryStaging runs op until it succeeds or stagingAttempts is reached. After a
 // successful apply the version is never revisited, so a brief bucket failure
@@ -133,12 +142,15 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	// Check if already in terminal state
-	if smoothAction.Status.State == "Applied" ||
-		smoothAction.Status.State == "RolledBack" ||
-		smoothAction.Status.State == "Declined" ||
-		smoothAction.Status.State == "Error" {
+	if isFinished(smoothAction.Status.State) {
 		log.Info("SmoothAction in terminal state", "state", smoothAction.Status.State)
-		return ctrl.Result{}, nil
+		return r.reportUnexecutedSpec(ctx, smoothAction)
+	}
+
+	// An execution runs within a single reconcile, so finding one in progress here
+	// means that the operator stopped half way through it.
+	if smoothAction.Status.State == stateExecuting {
+		return r.reportInterrupted(ctx, smoothAction)
 	}
 
 	// SUGGEST MODE: Wait for approval
@@ -159,9 +171,11 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if (smoothAction.Spec.Mode == "auto" || smoothAction.Spec.Approval.ApprovedBy != "") &&
 		smoothAction.Status.State == "Proposed" {
 
-		// The read above comes from a cache that may lag behind our own last status
-		// write. Writing the status back unchanged is refused when it does, so an
-		// action that already ran is never executed again.
+		// Claim the action before touching the cluster. The read above comes from a
+		// cache that may lag behind our own last write; the claim is refused when it
+		// does, so an action that already ran is never executed again.
+		smoothAction.Status.State = stateExecuting
+		smoothAction.Status.ObservedGeneration = smoothAction.Generation
 		if err := r.Status().Update(ctx, smoothAction); err != nil {
 			if apierrors.IsConflict(err) {
 				log.Info("SmoothAction read was stale, retrying")
@@ -196,7 +210,7 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		// A patch that will not parse or validate stops execution before the
 		// cluster is touched.
 		if len(planErrors) > 0 {
-			smoothAction.Status.State = "Error"
+			smoothAction.Status.State = stateError
 			smoothAction.Status.Errors = planErrors
 			r.Recorder.Event(smoothAction, "Warning", "Error",
 				fmt.Sprintf("Failed to build plan: %d error(s)", len(planErrors)))
@@ -215,7 +229,7 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		// Apply the plan through the executor and record the real outcome.
 		result, err := r.Executor.Execute(ctx, plan)
 		if err != nil {
-			smoothAction.Status.State = "Error"
+			smoothAction.Status.State = stateError
 			smoothAction.Status.Errors = []string{err.Error()}
 			r.Recorder.Event(smoothAction, "Warning", "Error",
 				fmt.Sprintf("Execution failed: %v", err))
@@ -244,7 +258,7 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 				fmt.Sprintf("Execution failed and was rolled back: %d error(s)", len(result.Errors)))
 			log.Info("SmoothAction rolled back", "errors", result.Errors)
 		default:
-			smoothAction.Status.State = "Error"
+			smoothAction.Status.State = stateError
 			r.Recorder.Event(smoothAction, "Warning", "Error",
 				fmt.Sprintf("Execution failed: %d error(s)", len(result.Errors)))
 			log.Info("SmoothAction errored", "errors", result.Errors)
@@ -264,6 +278,59 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// If we get here, unknown state
 	log.Info("SmoothAction in unknown state", "state", smoothAction.Status.State)
 	return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+}
+
+func isFinished(state string) bool {
+	switch state {
+	case "Applied", "RolledBack", "Declined", stateError:
+		return true
+	}
+	return false
+}
+
+// reportInterrupted ends an action whose execution was cut short. It is not
+// retried because its patches may be partly applied.
+func (r *SmoothActionReconciler) reportInterrupted(ctx context.Context, sa *smoothv1.SmoothAction) (ctrl.Result, error) {
+	message := "execution was interrupted because the operator stopped; " +
+		"the patches may be partly applied and were not retried"
+	sa.Status.State = stateError
+	sa.Status.Errors = []string{message}
+	return r.updateFresh(ctx, sa, func() { r.Recorder.Event(sa, "Warning", "Interrupted", message) })
+}
+
+// updateFresh writes the status only if the action was read at its latest version,
+// and calls onSaved when it was. A stale read is tried again shortly.
+func (r *SmoothActionReconciler) updateFresh(ctx context.Context, sa *smoothv1.SmoothAction, onSaved func()) (ctrl.Result, error) {
+	err := r.Status().Update(ctx, sa)
+	if apierrors.IsConflict(err) {
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
+	if err == nil {
+		onSaved()
+	}
+	return ctrl.Result{}, client.IgnoreNotFound(err)
+}
+
+// reportUnexecutedSpec flags a finished action whose spec was edited after its
+// execution started. The new spec is not executed: nobody approved it.
+func (r *SmoothActionReconciler) reportUnexecutedSpec(ctx context.Context, sa *smoothv1.SmoothAction) (ctrl.Result, error) {
+	if sa.Status.ObservedGeneration == 0 || sa.Status.ObservedGeneration == sa.Generation {
+		return ctrl.Result{}, nil
+	}
+	changed := meta.SetStatusCondition(&sa.Status.Conditions, metav1.Condition{
+		Type:               conditionSpecExecuted,
+		Status:             metav1.ConditionFalse,
+		Reason:             "SpecChanged",
+		ObservedGeneration: sa.Generation,
+		Message: "The spec was edited after execution started and the edit was not executed. " +
+			"Create a new SmoothAction to run it.",
+	})
+	if !changed {
+		return ctrl.Result{}, nil
+	}
+	return r.updateFresh(ctx, sa, func() {
+		r.Recorder.Event(sa, "Warning", "SpecChanged", "The edited spec was not executed; create a new SmoothAction to run it")
+	})
 }
 
 // saveOutcome stores the status of a finished execution. It patches instead of

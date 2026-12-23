@@ -125,9 +125,14 @@ type GitInfo struct {
 // SmoothActionStatus defines the observed state of SmoothAction.
 type SmoothActionStatus struct {
 	// State represents the current state of the action
-	// +kubebuilder:validation:Enum=Proposed;Applied;RolledBack;Declined;Error
+	// +kubebuilder:validation:Enum=Proposed;Executing;Applied;RolledBack;Declined;Error
 	// +optional
 	State string `json:"state,omitempty"`
+
+	// ObservedGeneration is the generation of the spec that was executed. When it
+	// is lower than metadata.generation, the current spec was never run.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
 	// Git contains Git-related information after commits
 	// +optional

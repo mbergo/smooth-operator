@@ -330,7 +330,7 @@ func (h *History) walk(ctx context.Context, repo *git.Repository, head *object.C
 		// Merges repeat what their branch already shows, and at the shallow edge
 		// the diff is unknown.
 		if len(c.ParentHashes) == 0 || (len(c.ParentHashes) == 1 && firstParent != nil) {
-			files, complete, err := changedFiles(firstParent, c)
+			files, complete, err := changedFiles(ctx, firstParent, c)
 			if err != nil {
 				return fmt.Errorf("diff %s: %w", c.Hash, err)
 			}
@@ -371,7 +371,7 @@ func (h *History) walk(ctx context.Context, repo *git.Repository, head *object.C
 
 // changedFiles lists the files a commit changed. It gives up on the rest, and
 // says so, once the commit has more than maxDiffEntries changes.
-func changedFiles(parent, c *object.Commit) (files []string, complete bool, err error) {
+func changedFiles(ctx context.Context, parent, c *object.Commit) (files []string, complete bool, err error) {
 	to, err := c.Tree()
 	if err != nil {
 		return nil, false, err
@@ -383,7 +383,7 @@ func changedFiles(parent, c *object.Commit) (files []string, complete bool, err 
 		}
 	}
 	d := &treeDiff{left: maxDiffEntries}
-	if err := d.walk(from, to, ""); err != nil {
+	if err := d.walk(ctx, from, to, ""); err != nil {
 		return nil, false, err
 	}
 	sort.Strings(d.files)
@@ -397,7 +397,7 @@ type treeDiff struct {
 	left  int
 }
 
-func (d *treeDiff) walk(from, to *object.Tree, dir string) error {
+func (d *treeDiff) walk(ctx context.Context, from, to *object.Tree, dir string) error {
 	old := map[string]object.TreeEntry{}
 	if from != nil {
 		for _, e := range from.Entries {
@@ -411,20 +411,23 @@ func (d *treeDiff) walk(from, to *object.Tree, dir string) error {
 			if existed && o.Hash == e.Hash && o.Mode == e.Mode {
 				continue
 			}
-			if err := d.entry(from, to, dir, e.Name, o.Mode == filemode.Dir, e.Mode == filemode.Dir, existed, true); err != nil {
+			if err := d.entry(ctx, from, to, dir, e.Name, o.Mode == filemode.Dir, e.Mode == filemode.Dir, existed, true); err != nil {
 				return err
 			}
 		}
 	}
 	for name, o := range old {
-		if err := d.entry(from, to, dir, name, o.Mode == filemode.Dir, false, true, false); err != nil {
+		if err := d.entry(ctx, from, to, dir, name, o.Mode == filemode.Dir, false, true, false); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (d *treeDiff) entry(from, to *object.Tree, dir, name string, oldDir, newDir, existed, exists bool) error {
+func (d *treeDiff) entry(ctx context.Context, from, to *object.Tree, dir, name string, oldDir, newDir, existed, exists bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if d.left <= 0 {
 		return nil
 	}
@@ -448,7 +451,7 @@ func (d *treeDiff) entry(from, to *object.Tree, dir, name string, oldDir, newDir
 			return err
 		}
 	}
-	return d.walk(a, b, full)
+	return d.walk(ctx, a, b, full)
 }
 
 // readDocs reads the known files at the root and in the app's own directory.

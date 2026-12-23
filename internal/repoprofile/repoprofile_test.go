@@ -156,7 +156,7 @@ func TestChangedFiles(t *testing.T) {
 	second := commitFiles(t, dir, 1, "second", map[string]string{"x/now-a-dir.go": "1", "a/new.go": "1"})
 	c1, _ := repo.CommitObject(plumbing.NewHash(first))
 	c2, _ := repo.CommitObject(plumbing.NewHash(second))
-	got, complete, err := changedFiles(c1, c2)
+	got, complete, err := changedFiles(context.Background(), c1, c2)
 	want := []string{"a/b/old.go", "a/new.go", "x", "x/now-a-dir.go"}
 	if err != nil || !complete || !reflect.DeepEqual(got, want) {
 		t.Errorf("got %v, %v, %v, want %v", got, complete, err, want)
@@ -164,8 +164,14 @@ func TestChangedFiles(t *testing.T) {
 
 	to, _ := c2.Tree()
 	d := &treeDiff{left: 2}
-	if err := d.walk(nil, to, ""); err != nil || len(d.files) > 2 || d.left != 0 {
+	if err := d.walk(context.Background(), nil, to, ""); err != nil || len(d.files) > 2 || d.left != 0 {
 		t.Errorf("limit ignored: %v, %v", d.files, err)
+	}
+
+	stopped, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := changedFiles(stopped, c1, c2); !errors.Is(err, context.Canceled) {
+		t.Errorf("diff went on after the deadline: %v", err)
 	}
 }
 
@@ -326,4 +332,21 @@ func TestProfileIsRebuiltOnlyWhenTheRepoMoves(t *testing.T) {
 	run("https://github.com/acme/gw", 2)
 	store.getErr = errors.New("bucket down")
 	run("https://github.com/acme/gw", 3)
+}
+
+func TestEvidenceIsShortAndNotRepeated(t *testing.T) {
+	h := &History{Docs: []Doc{{Path: "README.md"}}}
+	cited := []string{"README.md", " README.md "}
+	want := []string{"README.md"}
+	for i := range maxEvidence + 3 {
+		hash := strings.Repeat(string(rune('a'+i)), 40)
+		h.Commits = append(h.Commits, Commit{Hash: hash})
+		cited = append(cited, hash, hash[:shortHashLen], hash[:20])
+		if len(want) < maxEvidence {
+			want = append(want, hash[:shortHashLen])
+		}
+	}
+	if got := h.known(cited); !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
 }

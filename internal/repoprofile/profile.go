@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -41,6 +42,7 @@ const (
 	profileTimeout = 3 * time.Minute
 
 	maxClaims    = 5
+	maxEvidence  = 5
 	maxClaimLen  = 200
 	maxSystemLen = 60
 )
@@ -197,31 +199,37 @@ func (h *History) backed(claims []Claim) []Claim {
 	return out
 }
 
+// known keeps the evidence that exists, once each: a commit may be cited by any
+// prefix of its hash, which would let one commit fill the prompt.
 func (h *History) known(evidence []string) []string {
 	var out []string
 	for _, e := range evidence {
-		if h.has(strings.TrimSpace(e)) {
-			out = append(out, strings.TrimSpace(e))
+		if len(out) == maxEvidence {
+			break
+		}
+		if ref := h.find(strings.TrimSpace(e)); ref != "" && !slices.Contains(out, ref) {
+			out = append(out, ref)
 		}
 	}
 	return out
 }
 
-func (h *History) has(e string) bool {
+// find returns the document path or short commit hash e refers to, or "".
+func (h *History) find(e string) string {
 	for _, d := range h.Docs {
 		if d.Path == e {
-			return true
+			return e
 		}
 	}
 	if len(e) < shortHashLen {
-		return false
+		return ""
 	}
 	for _, c := range h.Commits {
 		if strings.HasPrefix(c.Hash, e) {
-			return true
+			return c.Hash[:shortHashLen]
 		}
 	}
-	return false
+	return ""
 }
 
 // Text renders the history for a prompt.

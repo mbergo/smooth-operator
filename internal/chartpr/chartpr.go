@@ -121,7 +121,8 @@ func (p *Publisher) Publish(ctx context.Context, c Change) (*Result, error) {
 		err    error
 	}
 	// go-git ignores ctx during the SSH handshake, so a silent server would block
-	// the caller. An abandoned attempt cannot push: its context is already done.
+	// the caller. An abandoned attempt cannot push: its context is already done,
+	// and its connection closes at the deadline (see proxyOptions).
 	done := make(chan outcome, 1)
 	go func() {
 		result, err := p.publish(ctx, c)
@@ -142,7 +143,7 @@ func (p *Publisher) publish(ctx context.Context, c Change) (*Result, error) {
 	}
 	repo, err := git.CloneContext(ctx, memory.NewStorage(), memfs.New(), &git.CloneOptions{
 		URL: p.URL, Auth: p.Auth, Depth: 1, SingleBranch: true, Tags: git.NoTags,
-		ReferenceName: plumbing.NewBranchReferenceName(base),
+		ReferenceName: plumbing.NewBranchReferenceName(base), ProxyOptions: proxyOptions(ctx),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("cloning the charts repository: %w", err)
@@ -184,7 +185,9 @@ func (p *Publisher) publish(ctx context.Context, c Change) (*Result, error) {
 		return nil, err
 	}
 	spec := config.RefSpec(fmt.Sprintf("%s:%s", head.Name(), plumbing.NewBranchReferenceName(branch)))
-	err = repo.PushContext(ctx, &git.PushOptions{RemoteName: remoteName, Auth: p.Auth, RefSpecs: []config.RefSpec{spec}})
+	err = repo.PushContext(ctx, &git.PushOptions{
+		RemoteName: remoteName, Auth: p.Auth, RefSpecs: []config.RefSpec{spec}, ProxyOptions: proxyOptions(ctx),
+	})
 	if err != nil {
 		return nil, fmt.Errorf("pushing %s: %w", branch, err)
 	}
@@ -231,6 +234,7 @@ func (p *Publisher) fetchBranch(ctx context.Context, repo *git.Repository, branc
 	spec := config.RefSpec(fmt.Sprintf("+%s:%s", plumbing.NewBranchReferenceName(branch), local))
 	err := repo.FetchContext(ctx, &git.FetchOptions{
 		RemoteName: remoteName, Auth: p.Auth, Depth: 1, Tags: git.NoTags, RefSpecs: []config.RefSpec{spec},
+		ProxyOptions: proxyOptions(ctx),
 	})
 	if errors.Is(err, git.NoMatchingRefSpecError{}) {
 		return plumbing.ZeroHash, nil

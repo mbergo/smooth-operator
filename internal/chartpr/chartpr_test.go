@@ -18,6 +18,7 @@ package chartpr
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -135,13 +136,23 @@ func TestPublishAgainAfterBaseMoved(t *testing.T) {
 }
 
 // A server that accepts the connection and then says nothing must not hold the
-// caller past the deadline.
+// caller past the deadline, nor keep the connection open after it.
 func TestPublishStopsWaitingForASilentServer(t *testing.T) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = l.Close() }()
+	closed := make(chan struct{})
+	go func() {
+		conn, err := l.Accept()
+		if err != nil {
+			return
+		}
+		_, _ = io.Copy(io.Discard, conn) // returns when the client hangs up
+		_ = conn.Close()
+		close(closed)
+	}()
 	auth := &ssh.Password{User: "git", Password: "x"}
 	auth.HostKeyCallback = gossh.InsecureIgnoreHostKey() //nolint:gosec // the server never answers
 	p := &Publisher{URL: "ssh://git@" + l.Addr().String() + "/charts.git", Auth: auth}
@@ -155,11 +166,17 @@ func TestPublishStopsWaitingForASilentServer(t *testing.T) {
 	}()
 	select {
 	case err := <-done:
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("got %v, want DeadlineExceeded", err)
+		// The context and the connection expire together, so either can win.
+		if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("got %v, want a deadline error", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Publish is still waiting after its deadline")
+	}
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the connection is still open after the deadline")
 	}
 }
 

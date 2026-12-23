@@ -279,7 +279,7 @@ The operator holds an SSH key that works on one repository, not a GitHub token. 
      --patch-file charts-patch.yaml
    ```
 
-After an action is applied, its branch and commit are in `status.git`. If the push fails, the action stays `Applied`, a `ChartNotProposed` event says why, and the operator tries again with growing pauses, also after a restart. It gives up only if the chart's branch already holds something else or the chart is gone from the bucket. If the operator stops while an action is still running, the action ends in `Error` and no chart is proposed.
+When a chart is pushed, its branch and commit are in `status.git`. The field stays empty if there was no push: chart pull requests are off, the plan contains a Secret, the chart did not change, or the push is pending or failed. If the push fails, the action stays `Applied`, a `ChartNotProposed` event says why, and the operator tries again with growing pauses, also after a restart. It gives up only if the chart's branch already holds something else or the chart is gone from the bucket. If the operator stops while an action is still running, the action ends in `Error` and no chart is proposed.
 
 ## Limits to know before you rely on it
 

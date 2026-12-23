@@ -170,19 +170,7 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		// Stage the plan to the "manobra" bucket before touching the cluster, so
 		// the attempt is recorded under a fresh immutable version. A staging
 		// failure is surfaced but does not abort the apply.
-		var stagedVersion string
-		if r.Staging != nil {
-			v, serr := r.stagePlan(ctx, smoothAction, plan)
-			stagedVersion = v
-			if serr != nil {
-				log.Error(serr, "Failed to stage plan")
-				r.Recorder.Event(smoothAction, "Warning", "StagingFailed",
-					fmt.Sprintf("Failed to stage plan: %v", serr))
-			} else {
-				r.Recorder.Event(smoothAction, "Normal", "Staged",
-					fmt.Sprintf("Staged plan at %s/%s/%s", smoothAction.Namespace, smoothAction.Name, stagedVersion))
-			}
-		}
+		stagedVersion := r.recordPlan(ctx, smoothAction, plan)
 
 		// Apply the plan through the executor and record the real outcome.
 		result, err := r.Executor.Execute(ctx, plan)
@@ -223,13 +211,7 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 
 		// Stage the real result alongside the plan, under the same version.
-		if r.Staging != nil && stagedVersion != "" {
-			if serr := r.stageResult(ctx, smoothAction, stagedVersion, result); serr != nil {
-				log.Error(serr, "Failed to stage result")
-				r.Recorder.Event(smoothAction, "Warning", "StagingFailed",
-					fmt.Sprintf("Failed to stage result: %v", serr))
-			}
-		}
+		r.recordResult(ctx, smoothAction, stagedVersion, result)
 
 		if err := r.Status().Update(ctx, smoothAction); err != nil {
 			log.Error(err, "Failed to update status after execution")
@@ -242,6 +224,34 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// If we get here, unknown state
 	log.Info("SmoothAction in unknown state", "state", smoothAction.Status.State)
 	return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+}
+
+// recordPlan stages the plan, if staging is enabled, and reports the outcome as
+// an event. It returns the staged version, or "" if there is none.
+func (r *SmoothActionReconciler) recordPlan(ctx context.Context, sa *smoothv1.SmoothAction, plan *planner.Plan) string {
+	if r.Staging == nil {
+		return ""
+	}
+	version, err := r.stagePlan(ctx, sa, plan)
+	if err != nil {
+		logf.FromContext(ctx).Error(err, "Failed to stage plan")
+		r.Recorder.Event(sa, "Warning", "StagingFailed", fmt.Sprintf("Failed to stage plan: %v", err))
+		return version
+	}
+	r.Recorder.Event(sa, "Normal", "Staged",
+		fmt.Sprintf("Staged plan at %s/%s/%s", sa.Namespace, sa.Name, version))
+	return version
+}
+
+// recordResult stages the result next to the plan staged as version.
+func (r *SmoothActionReconciler) recordResult(ctx context.Context, sa *smoothv1.SmoothAction, version string, result *executor.ExecutionResult) {
+	if r.Staging == nil || version == "" {
+		return
+	}
+	if err := r.stageResult(ctx, sa, version, result); err != nil {
+		logf.FromContext(ctx).Error(err, "Failed to stage result")
+		r.Recorder.Event(sa, "Warning", "StagingFailed", fmt.Sprintf("Failed to stage result: %v", err))
+	}
 }
 
 // stagePlan writes plan.json and the raw manifests for this execution to the

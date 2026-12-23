@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/mbergo/smooth-operator/internal/collector"
+	"github.com/mbergo/smooth-operator/internal/repoprofile"
 	openai "github.com/sashabaranov/go-openai"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -54,6 +55,7 @@ type RateLimiter struct {
 // ClientOptions configures the LLM client
 type ClientOptions struct {
 	APIKey      string
+	BaseURL     string // OpenAI-compatible endpoint; empty means OpenAI
 	Model       string
 	MaxTokens   int
 	Temperature float32
@@ -67,6 +69,7 @@ type ClientOptions struct {
 func DefaultClientOptions() ClientOptions {
 	return ClientOptions{
 		APIKey:               os.Getenv("OPENAI_API_KEY"),
+		BaseURL:              os.Getenv("OPENAI_BASE_URL"),
 		Model:                "gpt-4-turbo-preview",
 		MaxTokens:            4096,
 		Temperature:          0.3, // Lower for more consistent output
@@ -87,7 +90,11 @@ func NewClient(options ClientOptions) (*Client, error) {
 		return nil, fmt.Errorf("OpenAI API key is required (set OPENAI_API_KEY env var)")
 	}
 
-	client := openai.NewClient(options.APIKey)
+	clientConfig := openai.DefaultConfig(options.APIKey)
+	if options.BaseURL != "" {
+		clientConfig.BaseURL = options.BaseURL
+	}
+	client := openai.NewClientWithConfig(clientConfig)
 
 	rateLimiter := &RateLimiter{
 		tokens:     options.MaxRequestsPerMinute,
@@ -107,11 +114,13 @@ func NewClient(options ClientOptions) (*Client, error) {
 	}, nil
 }
 
-// GeneratePlan calls the LLM to generate a plan based on cluster context
+// GeneratePlan calls the LLM to generate a plan based on cluster context and, when
+// there is one, on the profile of the system's repository
 func (c *Client) GeneratePlan(
 	ctx context.Context,
 	userPrompt string,
 	aggregated *collector.AggregatedContext,
+	profile *repoprofile.Profile,
 ) (*LLMResponse, error) {
 	if !c.enabled {
 		return nil, fmt.Errorf("LLM client is not enabled")
@@ -132,7 +141,7 @@ func (c *Client) GeneratePlan(
 
 	// Build the prompt
 	systemPrompt := c.promptBuilder.BuildSystemPrompt()
-	userPromptText := c.promptBuilder.BuildPrompt(userPrompt, aggregated)
+	userPromptText := c.promptBuilder.BuildPrompt(userPrompt, aggregated, profile)
 
 	log.V(1).Info("LLM prompt built", "systemPromptLength", len(systemPrompt), "userPromptLength", len(userPromptText))
 

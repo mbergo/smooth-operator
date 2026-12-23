@@ -36,6 +36,7 @@ import (
 
 	smoothv1 "github.com/mbergo/smooth-operator/api/v1"
 	"github.com/mbergo/smooth-operator/internal/executor"
+	"github.com/mbergo/smooth-operator/internal/staging"
 )
 
 // fakeStagingStore is an in-memory staging.Store for asserting what the
@@ -60,6 +61,14 @@ func (f *fakeStagingStore) Put(_ context.Context, key string, data []byte) error
 	}
 	f.objects[key] = data
 	return nil
+}
+
+func (f *fakeStagingStore) Get(_ context.Context, key string) ([]byte, error) {
+	data, ok := f.objects[key]
+	if !ok {
+		return nil, staging.ErrNotFound
+	}
+	return data, nil
 }
 
 func (f *fakeStagingStore) ChildPrefixes(_ context.Context, prefix string) ([]string, error) {

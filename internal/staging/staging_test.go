@@ -18,6 +18,9 @@ package staging
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -33,6 +36,8 @@ func (m *memStore) Put(_ context.Context, key string, data []byte) error {
 	m.objects[key] = data
 	return nil
 }
+
+func (m *memStore) Get(context.Context, string) ([]byte, error) { return nil, ErrNotFound }
 
 func (m *memStore) ChildPrefixes(_ context.Context, prefix string) ([]string, error) {
 	set := map[string]struct{}{}
@@ -94,5 +99,29 @@ func TestNextVersion(t *testing.T) {
 	}
 	if v != "v1" {
 		t.Fatalf("expected v1 for a fresh action, got %s", v)
+	}
+}
+
+func TestS3Get(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/main/ok":
+			_, _ = w.Write([]byte("data"))
+		case "/main/denied":
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	s := &S3Store{Client: srv.Client(), Scheme: "http", Bucket: "main", Endpoint: strings.TrimPrefix(srv.URL, "http://")}
+	if got, err := s.Get(context.Background(), "ok"); err != nil || string(got) != "data" {
+		t.Errorf("Get(ok) = %q, %v", got, err)
+	}
+	if _, err := s.Get(context.Background(), "missing"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Get(missing) = %v, want ErrNotFound", err)
+	}
+	if _, err := s.Get(context.Background(), "denied"); err == nil || errors.Is(err, ErrNotFound) {
+		t.Errorf("Get(denied) = %v, want another error", err)
 	}
 }

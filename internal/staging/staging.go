@@ -25,6 +25,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -44,11 +45,19 @@ type Store interface {
 	// key if it exists; callers pick version-scoped keys so that never happens
 	// in normal operation.
 	Put(ctx context.Context, key string, data []byte) error
+	// Get reads key. It returns ErrNotFound when the key does not exist.
+	Get(ctx context.Context, key string) ([]byte, error)
 	// ChildPrefixes lists the immediate "subdirectory" names directly under
 	// prefix (S3 common prefixes with "/" as delimiter), without the trailing
 	// slash. prefix should end in "/".
 	ChildPrefixes(ctx context.Context, prefix string) ([]string, error)
 }
+
+// ErrNotFound is returned by Get when the key does not exist.
+var ErrNotFound = errors.New("object not found")
+
+// maxObjectBytes bounds what Get reads into memory.
+const maxObjectBytes = 1 << 20
 
 var versionRe = regexp.MustCompile(`^v(\d+)$`)
 
@@ -144,6 +153,35 @@ func (s *S3Store) Put(ctx context.Context, key string, data []byte) error {
 		return fmt.Errorf("put %q: HTTP %d: %s", key, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return nil
+}
+
+// Get implements Store.
+func (s *S3Store) Get(ctx context.Context, key string) ([]byte, error) {
+	u := &url.URL{Scheme: s.scheme(), Host: s.Endpoint, Path: "/" + s.Bucket + "/" + key}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	s.sign(req, nil)
+	resp, err := s.Client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, ErrNotFound
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxObjectBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode/100 != 2 {
+		return nil, fmt.Errorf("get %q: HTTP %d", key, resp.StatusCode)
+	}
+	if len(body) > maxObjectBytes {
+		return nil, fmt.Errorf("get %q: larger than %d bytes", key, maxObjectBytes)
+	}
+	return body, nil
 }
 
 var prefixTagRe = regexp.MustCompile(`<Prefix>([^<]*)</Prefix>`)

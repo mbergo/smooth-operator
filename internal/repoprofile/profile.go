@@ -1,0 +1,250 @@
+/*
+Copyright 2025.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package repoprofile works out what a system is (an e-commerce, an API gateway...)
+// from its Git history, so suggestions can take that into account.
+package repoprofile
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	"github.com/mbergo/smooth-operator/internal/staging"
+)
+
+const (
+	// UnknownSystem is the type used when the repository does not say what it is.
+	UnknownSystem = "unknown"
+
+	// cacheVersion changes when a stored profile should no longer be reused.
+	cacheVersion   = "p1"
+	profileTimeout = 3 * time.Minute
+)
+
+// Claim is one statement about the system. Evidence holds commit hashes or the
+// paths of files that were read.
+type Claim struct {
+	Text     string   `json:"text"`
+	Evidence []string `json:"evidence"`
+}
+
+// Profile is a short description of the system behind a repository.
+type Profile struct {
+	SystemType         string   `json:"systemType"`
+	SystemTypeEvidence []string `json:"systemTypeEvidence,omitempty"`
+	CriticalParts      []Claim  `json:"criticalParts,omitempty"`
+	ChangesOften       []Claim  `json:"changesOften,omitempty"`
+	PastFailures       []Claim  `json:"pastFailures,omitempty"`
+
+	// Set by the operator, not by the LLM.
+	Repo        string `json:"repo"`
+	Commit      string `json:"commit"`
+	CommitsRead int    `json:"commitsRead"`
+}
+
+// Source reads a repository.
+type Source interface {
+	Head(ctx context.Context, repoURL string) (string, error)
+	History(ctx context.Context, repoURL, gitPath string) (*History, string, error)
+}
+
+// Summarizer turns a history into a profile.
+type Summarizer interface {
+	SummarizeRepo(ctx context.Context, h *History) (*Profile, error)
+}
+
+// Profiler builds profiles and keeps them in the bucket, one per commit.
+type Profiler struct {
+	Source     Source
+	Summarizer Summarizer
+	// Store is optional. Without it, every call reads the repository again.
+	Store staging.Store
+}
+
+// Profile returns the profile of a repository, reading it again only when its
+// default branch has moved.
+func (p *Profiler) Profile(ctx context.Context, rawURL, gitPath string) (*Profile, error) {
+	ctx, cancel := context.WithTimeout(ctx, profileTimeout)
+	defer cancel()
+
+	repoURL, err := NormalizeURL(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	if p.Store != nil {
+		head, err := p.Source.Head(ctx, repoURL)
+		if err != nil {
+			return nil, err
+		}
+		if cached := p.load(ctx, cacheKey(repoURL, gitPath, head)); cached != nil {
+			return cached, nil
+		}
+	}
+
+	history, commit, err := p.Source.History(ctx, repoURL, gitPath)
+	if err != nil {
+		return nil, err
+	}
+	profile, err := p.Summarizer.SummarizeRepo(ctx, history)
+	if err != nil {
+		return nil, err
+	}
+	profile.verify(history)
+	profile.Repo, profile.Commit, profile.CommitsRead = repoURL, commit, len(history.Commits)
+
+	if p.Store != nil {
+		p.save(ctx, cacheKey(repoURL, gitPath, commit), profile)
+	}
+	return profile, nil
+}
+
+func (p *Profiler) load(ctx context.Context, key string) *Profile {
+	data, err := p.Store.Get(ctx, key)
+	if err != nil {
+		if !errors.Is(err, staging.ErrNotFound) {
+			log.FromContext(ctx).Error(err, "Failed to read the repo profile, building it again")
+		}
+		return nil
+	}
+	profile := &Profile{}
+	if err := json.Unmarshal(data, profile); err != nil {
+		log.FromContext(ctx).Error(err, "Stored repo profile is invalid, building it again")
+		return nil
+	}
+	return profile
+}
+
+func (p *Profiler) save(ctx context.Context, key string, profile *Profile) {
+	data, err := json.MarshalIndent(profile, "", "  ")
+	if err == nil {
+		err = p.Store.Put(ctx, key, data)
+	}
+	if err != nil {
+		log.FromContext(ctx).Error(err, "Failed to store the repo profile")
+	}
+}
+
+// cacheKey starts with "_repos", which no namespace can be called, so it never
+// mixes with the actions kept in the same bucket.
+func cacheKey(repoURL, gitPath, commit string) string {
+	sum := sha256.Sum256([]byte(repoURL + "\n" + cleanPath(gitPath)))
+	return fmt.Sprintf("_repos/%s/%x/%s.json", cacheVersion, sum[:12], commit)
+}
+
+// verify drops what the history does not back up: evidence that does not exist,
+// and claims left with none.
+func (p *Profile) verify(h *History) {
+	p.SystemType = strings.Join(strings.Fields(p.SystemType), " ")
+	p.SystemTypeEvidence = h.known(p.SystemTypeEvidence)
+	if p.SystemType == "" || len(p.SystemTypeEvidence) == 0 {
+		p.SystemType, p.SystemTypeEvidence = UnknownSystem, nil
+	}
+	p.CriticalParts = h.backed(p.CriticalParts)
+	p.ChangesOften = h.backed(p.ChangesOften)
+	p.PastFailures = h.backed(p.PastFailures)
+}
+
+func (h *History) backed(claims []Claim) []Claim {
+	var out []Claim
+	for _, c := range claims {
+		c.Text = strings.Join(strings.Fields(c.Text), " ")
+		c.Evidence = h.known(c.Evidence)
+		if c.Text != "" && len(c.Evidence) > 0 {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (h *History) known(evidence []string) []string {
+	var out []string
+	for _, e := range evidence {
+		if h.has(strings.TrimSpace(e)) {
+			out = append(out, strings.TrimSpace(e))
+		}
+	}
+	return out
+}
+
+func (h *History) has(e string) bool {
+	for _, d := range h.Docs {
+		if d.Path == e {
+			return true
+		}
+	}
+	if len(e) < shortHashLen {
+		return false
+	}
+	for _, c := range h.Commits {
+		if strings.HasPrefix(c.Hash, e) {
+			return true
+		}
+	}
+	return false
+}
+
+// Text renders the history for a prompt.
+func (h *History) Text() string {
+	var b strings.Builder
+	for _, d := range h.Docs {
+		fmt.Fprintf(&b, "FILE %s\n%s\n\n", d.Path, d.Content)
+	}
+	if len(h.HotDirs) > 0 {
+		b.WriteString("DIRECTORIES BY NUMBER OF COMMITS\n")
+		for _, d := range h.HotDirs {
+			fmt.Fprintf(&b, "%d %s\n", d.Commits, d.Path)
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("COMMITS, NEWEST FIRST\n")
+	for _, c := range h.Commits {
+		fmt.Fprintf(&b, "%s %s %s\n", c.Hash[:shortHashLen], c.Date.Format(time.DateOnly), c.Message)
+		if len(c.Files) > 0 {
+			fmt.Fprintf(&b, "  files: %s\n", strings.Join(c.Files, ", "))
+		}
+	}
+	return b.String()
+}
+
+// Text renders the profile for a prompt.
+func (p *Profile) Text() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Type of system: %s\n", p.SystemType)
+	for _, s := range []struct {
+		title  string
+		claims []Claim
+	}{
+		{"Critical parts", p.CriticalParts},
+		{"Changes often", p.ChangesOften},
+		{"Has broken before", p.PastFailures},
+	} {
+		if len(s.claims) == 0 {
+			continue
+		}
+		fmt.Fprintf(&b, "%s:\n", s.title)
+		for _, c := range s.claims {
+			fmt.Fprintf(&b, "- %s (%s)\n", c.Text, strings.Join(c.Evidence, ", "))
+		}
+	}
+	return b.String()
+}

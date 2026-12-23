@@ -89,11 +89,17 @@ spec:
         resources:
           limits:
             cpu: 500m
-            memory: 128Mi
+            memory: 512Mi # cloning a repository to profile it takes the most
           requests:
             cpu: 10m
             memory: 64Mi
-        volumeMounts: []
-      volumes: []
+        # Repositories are cloned here to be profiled, then removed.
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 1Gi
       serviceAccountName: controller-manager
       terminationGracePeriodSeconds: 10

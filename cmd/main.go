@@ -20,6 +20,7 @@ import (
 	"crypto/tls"
 	"flag"
 	"os"
+	"strings"
 	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
@@ -44,6 +45,7 @@ import (
 	"github.com/mbergo/smooth-operator/internal/logs"
 	"github.com/mbergo/smooth-operator/internal/metrics"
 	"github.com/mbergo/smooth-operator/internal/planner"
+	"github.com/mbergo/smooth-operator/internal/repoprofile"
 	"github.com/mbergo/smooth-operator/internal/staging"
 	// +kubebuilder:scaffold:imports
 )
@@ -251,27 +253,7 @@ func main() {
 		"highRiskNamespaces", riskOptions.HighRiskNamespaces,
 	)
 
-	// 7. Setup ChatSession Controller
-	if err := (&controller.ChatSessionReconciler{
-		Client:     mgr.GetClient(),
-		Scheme:     mgr.GetScheme(),
-		Aggregator: aggregator,
-		LLMClient:  llmClient,
-		Planner:    plannerEngine,
-		Reporter:   reporter,
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "unable to create controller", "controller", "ChatSession")
-		os.Exit(1)
-	}
-	// 8. Executor for applying changes
-	executorOptions := executor.DefaultExecutorOptions()
-	executorEngine := executor.NewExecutor(mgr.GetClient(), executorOptions)
-	setupLog.Info("⚙️  Executor initialized",
-		"rolloutTimeout", executorOptions.RolloutTimeout.String(),
-		"enableRollback", executorOptions.EnableRollback,
-	)
-
-	// 8b. Staging store (S3/SeaweedFS) for the "manobra" area, optional.
+	// 6b. Staging store (S3/SeaweedFS) for the "manobra" area, optional.
 	stagingStore, err := staging.NewFromEnv()
 	if err != nil {
 		setupLog.Error(err, "unable to configure staging store")
@@ -283,6 +265,40 @@ func main() {
 	} else {
 		setupLog.Info("🪣  Staging store disabled (S3_BUCKET/credentials not set)")
 	}
+
+	// 6c. Repository profiler: tells the LLM what kind of system it is looking at
+	profiler := &repoprofile.Profiler{
+		Source: &repoprofile.GitSource{
+			GitHubToken: os.Getenv("GITHUB_TOKEN"),
+			Private:     splitList(os.Getenv("REPO_PROFILE_PRIVATE")),
+		},
+		Summarizer: llmClient,
+		Allowed:    splitList(os.Getenv("REPO_PROFILE_ALLOWED")),
+	}
+	if stagingStore != nil {
+		profiler.Store = stagingStore
+	}
+
+	// 7. Setup ChatSession Controller
+	if err := (&controller.ChatSessionReconciler{
+		Client:     mgr.GetClient(),
+		Scheme:     mgr.GetScheme(),
+		Aggregator: aggregator,
+		LLMClient:  llmClient,
+		Planner:    plannerEngine,
+		Reporter:   reporter,
+		Profiler:   profiler,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "ChatSession")
+		os.Exit(1)
+	}
+	// 8. Executor for applying changes
+	executorOptions := executor.DefaultExecutorOptions()
+	executorEngine := executor.NewExecutor(mgr.GetClient(), executorOptions)
+	setupLog.Info("⚙️  Executor initialized",
+		"rolloutTimeout", executorOptions.RolloutTimeout.String(),
+		"enableRollback", executorOptions.EnableRollback,
+	)
 
 	// 9. Setup SmoothAction Controller
 	smoothReconciler := &controller.SmoothActionReconciler{
@@ -314,4 +330,9 @@ func main() {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
 	}
+}
+
+// splitList reads a comma separated environment variable.
+func splitList(v string) []string {
+	return strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ' ' })
 }

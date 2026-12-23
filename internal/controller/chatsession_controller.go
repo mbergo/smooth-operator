@@ -37,6 +37,7 @@ import (
 	"github.com/mbergo/smooth-operator/internal/collector"
 	"github.com/mbergo/smooth-operator/internal/llm"
 	"github.com/mbergo/smooth-operator/internal/planner"
+	"github.com/mbergo/smooth-operator/internal/repoprofile"
 )
 
 // ChatSessionReconciler reconciles a ChatSession object
@@ -47,6 +48,8 @@ type ChatSessionReconciler struct {
 	LLMClient  *llm.Client
 	Planner    *planner.Planner
 	Reporter   *planner.Reporter
+	// Profiler is optional. Without it, plans only see the cluster.
+	Profiler *repoprofile.Profiler
 }
 
 // +kubebuilder:rbac:groups=smoothoperator.io,resources=chatsessions,verbs=get;list;watch;create;update;patch;delete
@@ -188,7 +191,22 @@ func (r *ChatSessionReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		if r.LLMClient != nil && r.LLMClient.IsEnabled() {
 			log.Info("Calling LLM for plan generation")
 
-			llmResponse, err := r.LLMClient.GeneratePlan(ctx, chatSession.Spec.Prompt, aggregated)
+			// The profile only improves the plan, so a repository that cannot be
+			// read must not stop it.
+			var profile *repoprofile.Profile
+			profileNote := ""
+			if r.Profiler != nil {
+				profile, err = r.Profiler.Profile(ctx, chatSession.Spec.Metadata.GitRepo, chatSession.Spec.Metadata.GitPath)
+				if err != nil {
+					log.Error(err, "Failed to profile the repository, planning without it")
+					profileNote = "; no repository profile, plan uses the cluster only"
+				} else {
+					log.Info("Repository profiled", "systemType", profile.SystemType, "commit", profile.Commit)
+					profileNote = "; system: " + profile.SystemType
+				}
+			}
+
+			llmResponse, err := r.LLMClient.GeneratePlan(ctx, chatSession.Spec.Prompt, aggregated, profile)
 			if err != nil {
 				log.Error(err, "LLM plan generation failed")
 				chatSession.Status.State = "Failed"
@@ -256,8 +274,8 @@ func (r *ChatSessionReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			// Update status to completed
 			chatSession.Status.State = "Completed"
 			chatSession.Status.Reason = fmt.Sprintf(
-				"Plan generated with %d suggestions (confidence: %.0f%%, risk: %s)",
-				len(llmResponse.InferredNeeds), llmResponse.Confidence*100, llmResponse.Risk,
+				"Plan generated with %d suggestions (confidence: %.0f%%, risk: %s)%s",
+				len(llmResponse.InferredNeeds), llmResponse.Confidence*100, llmResponse.Risk, profileNote,
 			)
 			chatSession.Status.LastUpdated = metav1.Now().Format(time.RFC3339)
 

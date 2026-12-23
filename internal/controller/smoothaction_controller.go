@@ -53,6 +53,16 @@ const (
 	stateError     = "Error"
 	// conditionSpecExecuted is False when the current spec is not what was run.
 	conditionSpecExecuted = "SpecExecuted"
+	// conditionChartProposed tracks the push of the chart to Git. While its reason
+	// is reasonPending, its message is the bucket key of the chart to push.
+	conditionChartProposed = "ChartProposed"
+	reasonPending          = "Pending"
+)
+
+const (
+	reasonProposed  = "Proposed"
+	reasonUnchanged = "Unchanged"
+	reasonFailed    = "Failed"
 )
 
 // retryStaging runs op until it succeeds or stagingAttempts is reached. After a
@@ -153,6 +163,9 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// Check if already in terminal state
 	if isFinished(smoothAction.Status.State) {
 		log.Info("SmoothAction in terminal state", "state", smoothAction.Status.State)
+		if err := r.publishChart(ctx, smoothAction); err != nil {
+			return ctrl.Result{}, err
+		}
 		return r.reportUnexecutedSpec(ctx, smoothAction)
 	}
 
@@ -272,7 +285,7 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 
 		// Stage the real result alongside the plan, under the same version.
-		archive := r.recordResult(ctx, smoothAction, stagedVersion, result)
+		r.queueChart(smoothAction, r.recordResult(ctx, smoothAction, stagedVersion, result))
 
 		if err := r.saveOutcome(ctx, smoothAction, before); err != nil {
 			log.Error(err, "Failed to update status after execution")
@@ -280,7 +293,7 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 
 		// Only after the outcome is saved, so that Git cannot affect it.
-		return ctrl.Result{}, r.publishChart(ctx, smoothAction, stagedVersion, archive)
+		return ctrl.Result{}, r.publishChart(ctx, smoothAction)
 	}
 
 	// If we get here, unknown state
@@ -367,48 +380,62 @@ func (r *SmoothActionReconciler) recordPlan(ctx context.Context, sa *smoothv1.Sm
 }
 
 // recordResult stages the result next to the plan staged as version, plus a Helm
-// chart when the version worked in the cluster. It returns the staged chart, or
-// nil when there is none.
-func (r *SmoothActionReconciler) recordResult(ctx context.Context, sa *smoothv1.SmoothAction, version string, result *executor.ExecutionResult) []byte {
+// chart when the version worked in the cluster. It returns the key of the staged
+// chart, or "" when there is none.
+func (r *SmoothActionReconciler) recordResult(ctx context.Context, sa *smoothv1.SmoothAction, version string, result *executor.ExecutionResult) string {
 	if r.Staging == nil || version == "" {
-		return nil
+		return ""
 	}
 	if err := retryStaging(ctx, func() error { return r.stageResult(ctx, sa, version, result) }); err != nil {
 		logf.FromContext(ctx).Error(err, "Failed to stage result")
 		r.Recorder.Event(sa, "Warning", "StagingFailed", fmt.Sprintf("Failed to stage result: %v", err))
-		return nil
+		return ""
 	}
 	if !result.Success {
-		return nil
+		return ""
 	}
-	key, archive, err := r.stageChart(ctx, sa, version)
+	key, err := r.stageChart(ctx, sa, version)
 	if err != nil {
 		logf.FromContext(ctx).Error(err, "Failed to stage Helm chart")
 		r.Recorder.Event(sa, "Warning", "ChartFailed", fmt.Sprintf("Failed to stage Helm chart: %v", err))
-		return nil
+		return ""
 	}
 	r.Recorder.Event(sa, "Normal", "ChartStaged", fmt.Sprintf("Staged Helm chart at %s", key))
-	return archive
+	return key
 }
 
-// publishChart proposes a staged chart in the charts repository and records the
-// branch and commit. A failure is reported as an event: the action itself worked.
-func (r *SmoothActionReconciler) publishChart(ctx context.Context, sa *smoothv1.SmoothAction, version string, archive []byte) error {
-	if r.Charts == nil || archive == nil {
-		return nil
+// queueChart marks a staged chart for publishChart. The mark is saved with the
+// outcome, so a restart in between does not lose the pull request. It must run
+// before the outcome is saved: saving refreshes the action, and its patches may
+// then be an edit that never ran.
+func (r *SmoothActionReconciler) queueChart(sa *smoothv1.SmoothAction, key string) {
+	if r.Charts == nil || key == "" {
+		return
 	}
-	manifests := make([]string, 0, len(sa.Spec.Patches))
-	for _, patch := range sa.Spec.Patches {
-		manifests = append(manifests, patch.YAML)
-	}
-	if chart.HasSecret(manifests) {
+	if chart.HasSecret(patchYAMLs(sa)) {
 		r.Recorder.Event(sa, "Warning", "ChartNotProposed", "The chart contains a Secret, so it was not pushed to Git")
+		return
+	}
+	setChartCondition(sa, metav1.ConditionFalse, reasonPending, key)
+}
+
+// publishChart proposes a queued chart in the charts repository and records the
+// branch and commit. A failure is reported as an event: the action itself worked.
+// Running it twice for the same chart is harmless.
+func (r *SmoothActionReconciler) publishChart(ctx context.Context, sa *smoothv1.SmoothAction) error {
+	queued := meta.FindStatusCondition(sa.Status.Conditions, conditionChartProposed)
+	if r.Charts == nil || r.Staging == nil || queued == nil || queued.Reason != reasonPending {
 		return nil
 	}
+	key := queued.Message
+	version, _, _ := strings.Cut(strings.TrimPrefix(key, sa.Namespace+"/"+sa.Name+"/"), "/")
 
 	var pushed *chartpr.Result
 	err := retryStaging(ctx, func() error {
-		var err error
+		archive, err := r.Staging.Get(ctx, key)
+		if err != nil {
+			return fmt.Errorf("reading the staged chart: %w", err)
+		}
 		pushed, err = r.Charts.Publish(ctx, chartpr.Change{
 			Namespace: sa.Namespace, Name: sa.Name, Version: version, Archive: archive,
 		})
@@ -417,19 +444,43 @@ func (r *SmoothActionReconciler) publishChart(ctx context.Context, sa *smoothv1.
 		}
 		return err
 	})
-	if err != nil {
-		logf.FromContext(ctx).Error(err, "Failed to propose Helm chart")
-		r.Recorder.Event(sa, "Warning", "ChartNotProposed", fmt.Sprintf("Failed to push the chart to Git: %v", err))
-		return nil
+	if err != nil && ctx.Err() != nil {
+		return err // the operator is stopping: leave the chart queued
 	}
-	if pushed == nil {
-		r.Recorder.Event(sa, "Normal", "ChartUnchanged", "The charts repository already has this chart")
-		return nil
-	}
-	r.Recorder.Event(sa, "Normal", "ChartProposed", fmt.Sprintf("Pushed the chart to branch %s", pushed.Branch))
+
 	before := sa.DeepCopy()
-	sa.Status.Git = smoothv1.GitInfo{Commit: pushed.Commit, Branch: pushed.Branch}
+	switch {
+	case err != nil:
+		logf.FromContext(ctx).Error(err, "Failed to propose Helm chart")
+		message := fmt.Sprintf("Failed to push the chart to Git: %v", err)
+		setChartCondition(sa, metav1.ConditionFalse, reasonFailed, message)
+		r.Recorder.Event(sa, "Warning", "ChartNotProposed", message)
+	case pushed == nil:
+		message := "The charts repository already has this chart"
+		setChartCondition(sa, metav1.ConditionTrue, reasonUnchanged, message)
+		r.Recorder.Event(sa, "Normal", "ChartUnchanged", message)
+	default:
+		message := fmt.Sprintf("Pushed the chart to branch %s", pushed.Branch)
+		setChartCondition(sa, metav1.ConditionTrue, reasonProposed, message)
+		sa.Status.Git = smoothv1.GitInfo{Commit: pushed.Commit, Branch: pushed.Branch}
+		r.Recorder.Event(sa, "Normal", "ChartProposed", message)
+	}
 	return r.saveOutcome(ctx, sa, before)
+}
+
+func setChartCondition(sa *smoothv1.SmoothAction, status metav1.ConditionStatus, reason, message string) {
+	meta.SetStatusCondition(&sa.Status.Conditions, metav1.Condition{
+		Type: conditionChartProposed, Status: status, Reason: reason, Message: message,
+		ObservedGeneration: sa.Status.ObservedGeneration,
+	})
+}
+
+func patchYAMLs(sa *smoothv1.SmoothAction) []string {
+	out := make([]string, 0, len(sa.Spec.Patches))
+	for _, patch := range sa.Spec.Patches {
+		out = append(out, patch.YAML)
+	}
+	return out
 }
 
 // stagePlan writes plan.json and the raw manifests for this execution to the
@@ -492,18 +543,14 @@ func (r *SmoothActionReconciler) stageResult(ctx context.Context, sa *smoothv1.S
 }
 
 // stageChart compiles the applied patches into a Helm chart, stores the archive
-// under the given version and returns its key and contents.
-func (r *SmoothActionReconciler) stageChart(ctx context.Context, sa *smoothv1.SmoothAction, version string) (string, []byte, error) {
-	manifests := make([]string, 0, len(sa.Spec.Patches))
-	for _, patch := range sa.Spec.Patches {
-		manifests = append(manifests, patch.YAML)
-	}
-	file, archive, err := chart.Compile(sa.Name, version, manifests)
+// under the given version and returns its key.
+func (r *SmoothActionReconciler) stageChart(ctx context.Context, sa *smoothv1.SmoothAction, version string) (string, error) {
+	file, archive, err := chart.Compile(sa.Name, version, patchYAMLs(sa))
 	if err != nil {
-		return "", nil, err
+		return "", err
 	}
 	key := fmt.Sprintf("%s/%s/%s/chart/%s", sa.Namespace, sa.Name, version, file)
-	return key, archive, retryStaging(ctx, func() error { return r.Staging.Put(ctx, key, archive) })
+	return key, retryStaging(ctx, func() error { return r.Staging.Put(ctx, key, archive) })
 }
 
 // SetupWithManager sets up the controller with the Manager.

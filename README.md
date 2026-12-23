@@ -24,7 +24,7 @@ flowchart LR
 - **Waits for approval.** `suggest` mode is the default.
 - **Rolls back safely.** If a rollout fails, it undoes only what the action changed. If someone else edited the same field in the meantime, their edit stays and the action ends in `Error`.
 - **Runs each action once.** If the operator restarts halfway through, the action is marked `Error` and is not run again.
-- **Keeps a record.** Each run stores its plan, manifests, result and Helm chart in an S3 bucket.
+- **Keeps a record.** With a bucket configured, each run stores its plan, manifests and result, plus a Helm chart when it worked. If the bucket is unreachable, the action still runs and a warning event says what was not stored.
 - **Proposes the chart in Git.** Each applied chart becomes a branch, and a workflow opens the pull request. Charts that contain a `Secret` are never pushed.
 
 The LLM, the bucket and the pull requests are each optional. Without them the operator still runs actions that you write by hand.
@@ -251,7 +251,7 @@ The operator holds an SSH key that works on one repository, not a GitHub token. 
              gh pr create --head "$BRANCH" --base main --title "$title" --body-file body.md
    ```
 
-4. Give the operator the key. Set `CHARTS_REPO` in this same step, because the operator does not start with the URL and no key:
+4. Give the operator the key. Set `CHARTS_REPO` in this same step, because the operator does not start if it has the URL but no key or no bucket:
 
    ```sh
    kubectl -n smooth-operator-system create secret generic smooth-operator-charts \
@@ -276,16 +276,17 @@ The operator holds an SSH key that works on one repository, not a GitHub token. 
      --patch-file charts-patch.yaml
    ```
 
-After an action is applied, its branch and commit are in `status.git`. If the push fails, the action stays `Applied` and a `ChartNotProposed` event says why.
+After an action is applied, its branch and commit are in `status.git`. If the push fails, the action stays `Applied` and a `ChartNotProposed` event says why. If the operator restarts before the push, it pushes the chart when it comes back.
 
 ## Limits to know before you rely on it
 
-- **Permissions are cluster-wide.** The operator can change Deployments, Services, Ingresses and HorizontalPodAutoscalers in every namespace. Anyone who can create a `SmoothAction` or a `ChatSession` can use that power. Restrict who can create them.
+- **Permissions are cluster-wide.** The operator can change Deployments, Services, Ingresses and HorizontalPodAutoscalers in every namespace. Anyone who can create a `SmoothAction` or a `ChatSession` can use that power. With chart pull requests on, they can also open a branch in your charts repository. Restrict who can create them.
 - **Other kinds fail.** An action with a ConfigMap, for example, ends in `Error` until you grant the operator that permission.
 - **Secrets in a patch are stored as plain text** in the `SmoothAction` and in the bucket. They are kept out of Git, but do not put them in a patch.
 - **`approvedBy` is a text field**, not a verified identity. Kubernetes RBAC decides who can edit it.
 - **Prometheus and Loki are not connected yet.** Plans use cluster state only, not metrics or logs.
 - **The chat UI in `ui/` does not build yet.** Use `kubectl`.
+- **The charts repository is cloned into memory.** Keep it small and only for charts; the operator has a 512 MB limit.
 - **Real LLM output is untested.** The full flow was tested with a simulated LLM.
 - **Upgrading:** apply the new CRDs before the new operator, and wait for running actions to finish.
 

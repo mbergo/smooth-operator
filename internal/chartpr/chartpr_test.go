@@ -87,8 +87,8 @@ func TestPublish(t *testing.T) {
 	if err != nil || again.Commit != got.Commit {
 		t.Fatalf("publishing again: %+v, %v; want commit %s", again, err, got.Commit)
 	}
-	if _, err := p.Publish(ctx, change(t, "v1", "other")); err == nil {
-		t.Fatal("overwrote a branch that holds another chart")
+	if _, err := p.Publish(ctx, change(t, "v1", "other")); err == nil || !strings.Contains(err.Error(), "already exists with other content") {
+		t.Fatalf("got %v, want a branch conflict", err)
 	}
 	if now := run(t, remote, "rev-parse", got.Branch); now != got.Commit {
 		t.Fatalf("branch moved to %s", now)
@@ -104,6 +104,28 @@ func TestPublish(t *testing.T) {
 	}
 	if files := run(t, remote, "ls-tree", "-r", "--name-only", next.Branch); strings.Contains(files, "01-service") {
 		t.Fatalf("a removed template is still there:\n%s", files)
+	}
+}
+
+// A retry must recognize its own branch even if main moved on in the meantime.
+func TestPublishAgainAfterBaseMoved(t *testing.T) {
+	remote := newRemote(t)
+	p := &Publisher{URL: remote}
+	first := change(t, "v1", "a")
+	got, err := p.Publish(context.Background(), first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := first
+	other.Name = "other"
+	moved, err := p.Publish(context.Background(), other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run(t, remote, "update-ref", "refs/heads/main", moved.Commit)
+	again, err := p.Publish(context.Background(), first)
+	if err != nil || again.Commit != got.Commit {
+		t.Fatalf("got %+v, %v; want commit %s", again, err, got.Commit)
 	}
 }
 

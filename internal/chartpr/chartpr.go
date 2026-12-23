@@ -131,7 +131,8 @@ func (p *Publisher) Publish(ctx context.Context, c Change) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	same, err := sameTree(repo, head.Hash(), commit)
+	dir := chartDir(c)
+	same, err := sameChart(repo, head.Hash(), commit, dir)
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +146,7 @@ func (p *Publisher) Publish(ctx context.Context, c Change) (*Result, error) {
 		return nil, err
 	}
 	if !existing.IsZero() {
-		if same, err := sameTree(repo, existing, commit); err != nil || !same {
+		if same, err := sameChart(repo, existing, commit, dir); err != nil || !same {
 			return nil, errors.Join(fmt.Errorf("branch %s already exists with other content", branch), err)
 		}
 		return &Result{Branch: branch, Commit: existing.String()}, nil
@@ -159,6 +160,8 @@ func (p *Publisher) Publish(ctx context.Context, c Change) (*Result, error) {
 	return &Result{Branch: branch, Commit: commit.String()}, nil
 }
 
+func chartDir(c Change) string { return path.Join("charts", c.Namespace, c.Name) }
+
 // commitChart writes the chart to charts/<namespace>/<name> and commits it.
 func commitChart(repo *git.Repository, c Change) (plumbing.Hash, error) {
 	files, err := loader.LoadArchiveFiles(bytes.NewReader(c.Archive))
@@ -169,7 +172,7 @@ func commitChart(repo *git.Repository, c Change) (plumbing.Hash, error) {
 	if err != nil {
 		return plumbing.ZeroHash, err
 	}
-	dir := path.Join("charts", c.Namespace, c.Name)
+	dir := chartDir(c)
 	if err := util.RemoveAll(tree.Filesystem, dir); err != nil {
 		return plumbing.ZeroHash, err
 	}
@@ -211,14 +214,33 @@ func (p *Publisher) fetchBranch(ctx context.Context, repo *git.Repository, branc
 	return ref.Hash(), nil
 }
 
-func sameTree(repo *git.Repository, a, b plumbing.Hash) (bool, error) {
-	ca, err := repo.CommitObject(a)
+// sameChart reports whether two commits hold the same files in dir. The rest of
+// the tree is ignored, because the base branch moves on between attempts.
+func sameChart(repo *git.Repository, a, b plumbing.Hash, dir string) (bool, error) {
+	ha, err := treeHash(repo, a, dir)
 	if err != nil {
 		return false, err
 	}
-	cb, err := repo.CommitObject(b)
+	hb, err := treeHash(repo, b, dir)
+	return ha == hb, err
+}
+
+// treeHash returns the hash of dir in a commit, or the zero hash if it has none.
+func treeHash(repo *git.Repository, commit plumbing.Hash, dir string) (plumbing.Hash, error) {
+	c, err := repo.CommitObject(commit)
 	if err != nil {
-		return false, err
+		return plumbing.ZeroHash, err
 	}
-	return ca.TreeHash == cb.TreeHash, nil
+	root, err := c.Tree()
+	if err != nil {
+		return plumbing.ZeroHash, err
+	}
+	tree, err := root.Tree(dir)
+	if errors.Is(err, object.ErrDirectoryNotFound) {
+		return plumbing.ZeroHash, nil
+	}
+	if err != nil {
+		return plumbing.ZeroHash, err
+	}
+	return tree.Hash, nil
 }

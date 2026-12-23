@@ -96,19 +96,30 @@ func escape(doc []byte) []byte {
 	return bytes.ReplaceAll(doc, []byte("{{"), []byte(`{{"{{"}}`))
 }
 
-// HasSecret reports whether any manifest is a Secret, alone or inside a List.
+// HasSecret reports whether any manifest is a Secret, alone or inside a list.
 // A manifest that cannot be read counts as one.
 func HasSecret(manifests []string) bool {
 	for _, m := range manifests {
 		obj, err := decode(m)
-		if err != nil || obj.GetKind() == "Secret" {
+		if err != nil || holdsSecret(obj.Object) {
 			return true
 		}
-		items, _, _ := unstructured.NestedSlice(obj.Object, "items")
-		for _, item := range items {
-			if o, ok := item.(map[string]interface{}); ok && o["kind"] == "Secret" {
-				return true
-			}
+	}
+	return false
+}
+
+func holdsSecret(obj map[string]interface{}) bool {
+	kind, _ := obj["kind"].(string)
+	if kind == "Secret" || kind == "SecretList" {
+		return true
+	}
+	if !strings.HasSuffix(kind, "List") {
+		return false
+	}
+	items, _ := obj["items"].([]interface{})
+	for _, item := range items {
+		if o, ok := item.(map[string]interface{}); ok && holdsSecret(o) {
+			return true
 		}
 	}
 	return false

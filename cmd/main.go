@@ -318,7 +318,8 @@ func main() {
 	}
 	if charts != nil {
 		if stagingStore == nil {
-			setupLog.Info("Chart pull requests need the staging store, which is disabled")
+			setupLog.Error(nil, "CHARTS_REPO needs the bucket: set S3_ENDPOINT, S3_BUCKET and its credentials")
+			os.Exit(1)
 		}
 		smoothReconciler.Charts = charts
 		setupLog.Info("Chart pull requests enabled", "repository", charts.URL)

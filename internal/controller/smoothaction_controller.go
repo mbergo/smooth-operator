@@ -228,7 +228,8 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 }
 
 // recordPlan stages the plan, if staging is enabled, and reports the outcome as
-// an event. It returns the staged version, or "" if there is none.
+// an event. It returns the version, or "" unless the whole plan was staged, so
+// that no result or chart is ever stored next to an incomplete plan.
 func (r *SmoothActionReconciler) recordPlan(ctx context.Context, sa *smoothv1.SmoothAction, plan *planner.Plan) string {
 	if r.Staging == nil {
 		return ""
@@ -237,7 +238,7 @@ func (r *SmoothActionReconciler) recordPlan(ctx context.Context, sa *smoothv1.Sm
 	if err != nil {
 		logf.FromContext(ctx).Error(err, "Failed to stage plan")
 		r.Recorder.Event(sa, "Warning", "StagingFailed", fmt.Sprintf("Failed to stage plan: %v", err))
-		return version
+		return ""
 	}
 	r.Recorder.Event(sa, "Normal", "Staged",
 		fmt.Sprintf("Staged plan at %s/%s/%s", sa.Namespace, sa.Name, version))

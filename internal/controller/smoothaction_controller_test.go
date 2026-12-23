@@ -38,6 +38,7 @@ import (
 // reconciler writes to the "manobra" bucket, without reaching S3.
 type fakeStagingStore struct {
 	objects map[string][]byte
+	failOn  string // Put fails for keys containing this, when set
 }
 
 func newFakeStagingStore() *fakeStagingStore {
@@ -45,6 +46,9 @@ func newFakeStagingStore() *fakeStagingStore {
 }
 
 func (f *fakeStagingStore) Put(_ context.Context, key string, data []byte) error {
+	if f.failOn != "" && strings.Contains(key, f.failOn) {
+		return fmt.Errorf("put %q refused", key)
+	}
 	f.objects[key] = data
 	return nil
 }
@@ -161,6 +165,40 @@ var _ = Describe("SmoothAction Controller", func() {
 			Expect(store.objects).To(HaveKey(base + "manifests/00-configmap.yaml"))
 			Expect(store.objects).To(HaveKey(base + "chart/" + resourceName + "-0.1.0.tgz"))
 			Expect(string(store.objects[base+"result.json"])).To(ContainSubstring("\"success\": true"))
+		})
+	})
+
+	Context("When the plan cannot be fully staged", func() {
+		It("still applies, but stores no result or chart", func() {
+			ctx := context.Background()
+			key := types.NamespacedName{Name: "test-staging-fails", Namespace: "default"}
+			sa := &smoothv1.SmoothAction{
+				ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
+				Spec: smoothv1.SmoothActionSpec{
+					ChatRef:  "chat-staging-fails",
+					Mode:     "suggest",
+					Approval: smoothv1.ApprovalInfo{Required: true, ApprovedBy: "cap"},
+					Patches:  []smoothv1.Patch{{Kind: "ConfigMap", YAML: configMapPatchYAML("smooth-unstaged-cm")}},
+				},
+			}
+			Expect(k8sClient.Create(ctx, sa)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(k8sClient.Delete(ctx, sa)).To(Succeed())
+				cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "smooth-unstaged-cm", Namespace: "default"}}
+				Expect(k8sClient.Delete(ctx, cm)).To(Succeed())
+			})
+
+			store := newFakeStagingStore()
+			store.failOn = "manifests/"
+			r := newReconciler()
+			r.Staging = store
+			reconcileUntilDone(ctx, r, key)
+
+			updated := &smoothv1.SmoothAction{}
+			Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
+			Expect(updated.Status.State).To(Equal("Applied"))
+			Expect(store.objects).To(HaveLen(1))
+			Expect(store.objects).To(HaveKey("default/test-staging-fails/v1/plan.json"))
 		})
 	})
 

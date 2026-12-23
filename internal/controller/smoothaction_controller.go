@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -34,6 +35,7 @@ import (
 
 	smoothv1 "github.com/mbergo/smooth-operator/api/v1"
 	"github.com/mbergo/smooth-operator/internal/chart"
+	"github.com/mbergo/smooth-operator/internal/chartpr"
 	"github.com/mbergo/smooth-operator/internal/executor"
 	"github.com/mbergo/smooth-operator/internal/planner"
 	"github.com/mbergo/smooth-operator/internal/staging"
@@ -82,6 +84,13 @@ type SmoothActionReconciler struct {
 	// object-store "manobra" area, one immutable version per run. Nil disables
 	// staging (the controller then behaves as before).
 	Staging staging.Store
+	// Charts, when set, proposes each staged chart as a pull request.
+	Charts ChartPublisher
+}
+
+// ChartPublisher pushes a chart version for review.
+type ChartPublisher interface {
+	Publish(ctx context.Context, c chartpr.Change) (*chartpr.Result, error)
 }
 
 // +kubebuilder:rbac:groups=smoothoperator.io,resources=smoothactions,verbs=get;list;watch;create;update;patch;delete
@@ -243,8 +252,6 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		smoothAction.Status.AppliedAt = metav1.Now().Format(time.RFC3339)
 		smoothAction.Status.Errors = result.Errors
 
-		// Status.Git is intentionally left empty here; real Git information will
-		// come from the GitOps agent, not from this controller.
 		switch {
 		case result.Success:
 			smoothAction.Status.State = "Applied"
@@ -265,14 +272,15 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 
 		// Stage the real result alongside the plan, under the same version.
-		r.recordResult(ctx, smoothAction, stagedVersion, result)
+		archive := r.recordResult(ctx, smoothAction, stagedVersion, result)
 
 		if err := r.saveOutcome(ctx, smoothAction, before); err != nil {
 			log.Error(err, "Failed to update status after execution")
 			return ctrl.Result{}, err
 		}
 
-		return ctrl.Result{}, nil
+		// Only after the outcome is saved, so that Git cannot affect it.
+		return ctrl.Result{}, r.publishChart(ctx, smoothAction, stagedVersion, archive)
 	}
 
 	// If we get here, unknown state
@@ -359,26 +367,69 @@ func (r *SmoothActionReconciler) recordPlan(ctx context.Context, sa *smoothv1.Sm
 }
 
 // recordResult stages the result next to the plan staged as version, plus a Helm
-// chart when the version worked in the cluster.
-func (r *SmoothActionReconciler) recordResult(ctx context.Context, sa *smoothv1.SmoothAction, version string, result *executor.ExecutionResult) {
+// chart when the version worked in the cluster. It returns the staged chart, or
+// nil when there is none.
+func (r *SmoothActionReconciler) recordResult(ctx context.Context, sa *smoothv1.SmoothAction, version string, result *executor.ExecutionResult) []byte {
 	if r.Staging == nil || version == "" {
-		return
+		return nil
 	}
 	if err := retryStaging(ctx, func() error { return r.stageResult(ctx, sa, version, result) }); err != nil {
 		logf.FromContext(ctx).Error(err, "Failed to stage result")
 		r.Recorder.Event(sa, "Warning", "StagingFailed", fmt.Sprintf("Failed to stage result: %v", err))
-		return
+		return nil
 	}
 	if !result.Success {
-		return
+		return nil
 	}
-	key, err := r.stageChart(ctx, sa, version)
+	key, archive, err := r.stageChart(ctx, sa, version)
 	if err != nil {
 		logf.FromContext(ctx).Error(err, "Failed to stage Helm chart")
 		r.Recorder.Event(sa, "Warning", "ChartFailed", fmt.Sprintf("Failed to stage Helm chart: %v", err))
-		return
+		return nil
 	}
 	r.Recorder.Event(sa, "Normal", "ChartStaged", fmt.Sprintf("Staged Helm chart at %s", key))
+	return archive
+}
+
+// publishChart proposes a staged chart in the charts repository and records the
+// branch and commit. A failure is reported as an event: the action itself worked.
+func (r *SmoothActionReconciler) publishChart(ctx context.Context, sa *smoothv1.SmoothAction, version string, archive []byte) error {
+	if r.Charts == nil || archive == nil {
+		return nil
+	}
+	manifests := make([]string, 0, len(sa.Spec.Patches))
+	for _, patch := range sa.Spec.Patches {
+		manifests = append(manifests, patch.YAML)
+	}
+	if chart.HasSecret(manifests) {
+		r.Recorder.Event(sa, "Warning", "ChartNotProposed", "The chart contains a Secret, so it was not pushed to Git")
+		return nil
+	}
+
+	var pushed *chartpr.Result
+	err := retryStaging(ctx, func() error {
+		var err error
+		pushed, err = r.Charts.Publish(ctx, chartpr.Change{
+			Namespace: sa.Namespace, Name: sa.Name, Version: version, Archive: archive,
+		})
+		if errors.Is(err, chartpr.ErrNoChange) {
+			return nil
+		}
+		return err
+	})
+	if err != nil {
+		logf.FromContext(ctx).Error(err, "Failed to propose Helm chart")
+		r.Recorder.Event(sa, "Warning", "ChartNotProposed", fmt.Sprintf("Failed to push the chart to Git: %v", err))
+		return nil
+	}
+	if pushed == nil {
+		r.Recorder.Event(sa, "Normal", "ChartUnchanged", "The charts repository already has this chart")
+		return nil
+	}
+	r.Recorder.Event(sa, "Normal", "ChartProposed", fmt.Sprintf("Pushed the chart to branch %s", pushed.Branch))
+	before := sa.DeepCopy()
+	sa.Status.Git = smoothv1.GitInfo{Commit: pushed.Commit, Branch: pushed.Branch}
+	return r.saveOutcome(ctx, sa, before)
 }
 
 // stagePlan writes plan.json and the raw manifests for this execution to the
@@ -441,18 +492,18 @@ func (r *SmoothActionReconciler) stageResult(ctx context.Context, sa *smoothv1.S
 }
 
 // stageChart compiles the applied patches into a Helm chart, stores the archive
-// under the given version and returns its key.
-func (r *SmoothActionReconciler) stageChart(ctx context.Context, sa *smoothv1.SmoothAction, version string) (string, error) {
+// under the given version and returns its key and contents.
+func (r *SmoothActionReconciler) stageChart(ctx context.Context, sa *smoothv1.SmoothAction, version string) (string, []byte, error) {
 	manifests := make([]string, 0, len(sa.Spec.Patches))
 	for _, patch := range sa.Spec.Patches {
 		manifests = append(manifests, patch.YAML)
 	}
 	file, archive, err := chart.Compile(sa.Name, version, manifests)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	key := fmt.Sprintf("%s/%s/%s/chart/%s", sa.Namespace, sa.Name, version, file)
-	return key, retryStaging(ctx, func() error { return r.Staging.Put(ctx, key, archive) })
+	return key, archive, retryStaging(ctx, func() error { return r.Staging.Put(ctx, key, archive) })
 }
 
 // SetupWithManager sets up the controller with the Manager.

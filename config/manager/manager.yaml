@@ -97,6 +97,12 @@ spec:
         #   REPO_PROFILE_ALLOWED  what may be read, default github.com
         #   REPO_PROFILE_PRIVATE  github.com repositories read with GITHUB_TOKEN. Anyone who
         #                         can create a ChatSession can have these summarized by the LLM.
+        # Chart pull requests, optional. The repository needs a workflow that opens a PR
+        # for each smooth/** branch, and a deploy key with write access:
+        #   CHARTS_REPO              SSH URL, such as git@github.com:owner/charts.git
+        #   CHARTS_BASE_BRANCH       default main
+        #   CHARTS_SSH_KEY_FILE      private key, mounted from a Secret
+        #   CHARTS_KNOWN_HOSTS_FILE  the Git server's host keys
         # Repositories are cloned here to be profiled, then removed.
         volumeMounts:
         - name: tmp

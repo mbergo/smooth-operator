@@ -96,6 +96,24 @@ func escape(doc []byte) []byte {
 	return bytes.ReplaceAll(doc, []byte("{{"), []byte(`{{"{{"}}`))
 }
 
+// HasSecret reports whether any manifest is a Secret, alone or inside a List.
+// A manifest that cannot be read counts as one.
+func HasSecret(manifests []string) bool {
+	for _, m := range manifests {
+		obj, err := decode(m)
+		if err != nil || obj.GetKind() == "Secret" {
+			return true
+		}
+		items, _, _ := unstructured.NestedSlice(obj.Object, "items")
+		for _, item := range items {
+			if o, ok := item.(map[string]interface{}); ok && o["kind"] == "Secret" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func decode(manifest string) (*unstructured.Unstructured, error) {
 	obj := &unstructured.Unstructured{}
 	if err := utilyaml.NewYAMLOrJSONDecoder(strings.NewReader(manifest), 4096).Decode(obj); err != nil {

@@ -110,6 +110,8 @@ func TestS3Get(t *testing.T) {
 		switch r.URL.Path {
 		case "/main/ok":
 			_, _ = w.Write([]byte("data"))
+		case "/main/big":
+			_, _ = w.Write(make([]byte, 2<<20))
 		case "/main/denied":
 			w.WriteHeader(http.StatusForbidden)
 		default:
@@ -120,6 +122,9 @@ func TestS3Get(t *testing.T) {
 	s := &S3Store{Client: srv.Client(), Scheme: "http", Bucket: "main", Endpoint: strings.TrimPrefix(srv.URL, "http://")}
 	if got, err := s.Get(context.Background(), "ok"); err != nil || string(got) != "data" {
 		t.Errorf("Get(ok) = %q, %v", got, err)
+	}
+	if got, err := s.Get(context.Background(), "big"); err != nil || len(got) != 2<<20 {
+		t.Errorf("Get(big) = %d bytes, %v", len(got), err)
 	}
 	if _, err := s.Get(context.Background(), "missing"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("Get(missing) = %v, want ErrNotFound", err)

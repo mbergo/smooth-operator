@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	smoothv1 "github.com/mbergo/smooth-operator/api/v1"
+	"github.com/mbergo/smooth-operator/internal/chartpr"
 	"github.com/mbergo/smooth-operator/internal/collector"
 	"github.com/mbergo/smooth-operator/internal/controller"
 	"github.com/mbergo/smooth-operator/internal/executor"
@@ -309,6 +310,19 @@ func main() {
 	}
 	if stagingStore != nil {
 		smoothReconciler.Staging = stagingStore
+	}
+	charts, err := chartpr.NewFromEnv()
+	if err != nil {
+		setupLog.Error(err, "unable to configure the charts repository")
+		os.Exit(1)
+	}
+	if charts != nil {
+		if stagingStore == nil {
+			setupLog.Error(nil, "CHARTS_REPO needs the bucket: set S3_ENDPOINT, S3_BUCKET and its credentials")
+			os.Exit(1)
+		}
+		smoothReconciler.Charts = charts
+		setupLog.Info("Chart pull requests enabled", "repository", charts.URL)
 	}
 	if err := smoothReconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "SmoothAction")

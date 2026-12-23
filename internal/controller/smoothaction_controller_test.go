@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	smoothv1 "github.com/mbergo/smooth-operator/api/v1"
+	"github.com/mbergo/smooth-operator/internal/chartpr"
 	"github.com/mbergo/smooth-operator/internal/executor"
 	"github.com/mbergo/smooth-operator/internal/staging"
 )
@@ -87,6 +88,30 @@ func (f *fakeStagingStore) ChildPrefixes(_ context.Context, prefix string) ([]st
 		out = append(out, p)
 	}
 	return out, nil
+}
+
+// fakePublisher records the charts it is given and fails the first failTimes.
+type fakePublisher struct {
+	calls     []chartpr.Change
+	failTimes int
+	err       error // what a failure returns
+	onPublish func()
+}
+
+var errGitDown = fmt.Errorf("git server is down")
+
+func (f *fakePublisher) Publish(_ context.Context, c chartpr.Change) (*chartpr.Result, error) {
+	f.calls = append(f.calls, c)
+	if f.onPublish != nil {
+		f.onPublish()
+	}
+	if len(f.calls) <= f.failTimes {
+		if f.err != nil {
+			return nil, f.err
+		}
+		return nil, errGitDown
+	}
+	return &chartpr.Result{Branch: "smooth/" + c.Version, Commit: "abc"}, nil
 }
 
 // staleClient serves an old copy of the SmoothAction, like an informer cache that
@@ -543,6 +568,150 @@ spec:
 			r.recordResult(ctx, sa, "v1", &executor.ExecutionResult{Success: true})
 			Expect(store.failed).To(Equal(2))
 			Expect(store.objects).To(HaveKey("default/flaky/v1/chart/flaky-0.1.0.tgz"))
+		})
+	})
+
+	Context("When charts are proposed in Git", func() {
+		const name = "test-chart-pr"
+		ctx := context.Background()
+		key := types.NamespacedName{Name: name, Namespace: "default"}
+
+		// editOnResult runs while the result is being stored.
+		var editOnResult func()
+
+		execute := func(charts *fakePublisher, patch smoothv1.Patch) (*smoothv1.SmoothAction, string) {
+			DeferCleanup(func(delay time.Duration) { stagingRetryDelay = delay }, stagingRetryDelay)
+			stagingRetryDelay = time.Millisecond
+			sa := &smoothv1.SmoothAction{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+				Spec: smoothv1.SmoothActionSpec{
+					ChatRef: "chat", Mode: "suggest",
+					Approval: smoothv1.ApprovalInfo{Required: true, ApprovedBy: "alice"},
+					Patches:  []smoothv1.Patch{patch},
+				},
+			}
+			Expect(k8sClient.Create(ctx, sa)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, sa))).To(Succeed())
+				meta := metav1.ObjectMeta{Name: "chart-pr", Namespace: "default"}
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &corev1.ConfigMap{ObjectMeta: meta}))).To(Succeed())
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &corev1.Secret{ObjectMeta: meta}))).To(Succeed())
+			})
+			recorder := record.NewFakeRecorder(100)
+			r := &SmoothActionReconciler{
+				Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: recorder,
+				Executor: executor.NewExecutor(k8sClient, executor.DefaultExecutorOptions()),
+				Charts:   charts,
+				Staging: &hookStore{fakeStagingStore: newFakeStagingStore(), onPut: func(k string) {
+					if strings.HasSuffix(k, "result.json") && editOnResult != nil {
+						editOnResult()
+					}
+				}},
+			}
+			for range 4 {
+				// A failed push is returned so that the controller tries again later.
+				if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key}); err != nil {
+					Expect(err).To(MatchError(errGitDown))
+				}
+			}
+			got := &smoothv1.SmoothAction{}
+			Expect(k8sClient.Get(ctx, key, got)).To(Succeed())
+			Expect(got.Status.State).To(Equal("Applied"))
+			close(recorder.Events)
+			var events strings.Builder
+			for e := range recorder.Events {
+				events.WriteString(e + "\n")
+			}
+			return got, events.String()
+		}
+		configMap := smoothv1.Patch{Kind: "ConfigMap", YAML: configMapPatchYAML("chart-pr")}
+
+		It("proposes the chart after saving the outcome, and records the branch", func() {
+			charts := &fakePublisher{failTimes: 1}
+			charts.onPublish = func() {
+				saved := &smoothv1.SmoothAction{}
+				Expect(k8sClient.Get(ctx, key, saved)).To(Succeed())
+				Expect(saved.Status.State).To(Equal("Applied"))
+			}
+			got, events := execute(charts, configMap)
+			Expect(charts.calls).To(HaveLen(2))
+			Expect(charts.calls[1].Version).To(Equal("v1"))
+			Expect(charts.calls[1].Archive).NotTo(BeEmpty())
+			Expect(got.Status.Git).To(Equal(smoothv1.GitInfo{Branch: "smooth/v1", Commit: "abc"}))
+			Expect(events).To(ContainSubstring("ChartProposed"))
+		})
+
+		It("keeps the action Applied and the chart queued while Git is down", func() {
+			got, events := execute(&fakePublisher{failTimes: 100}, configMap)
+			Expect(got.Status.Git).To(Equal(smoothv1.GitInfo{}))
+			Expect(got.Status.Errors).To(BeEmpty())
+			Expect(events).To(ContainSubstring("ChartNotProposed"))
+			queued := meta.FindStatusCondition(got.Status.Conditions, conditionChartProposed)
+			Expect(queued.Reason).To(Equal(reasonPending))
+			Expect(queued.Message).To(HavePrefix("default/" + name + "/v1/chart/"))
+		})
+
+		It("gives up when the branch already holds something else", func() {
+			charts := &fakePublisher{failTimes: 100, err: chartpr.ErrConflict}
+			got, events := execute(charts, configMap)
+			Expect(charts.calls).To(HaveLen(1))
+			Expect(events).To(ContainSubstring("ChartNotProposed"))
+			failed := meta.FindStatusCondition(got.Status.Conditions, conditionChartProposed)
+			Expect(failed.Reason).To(Equal(reasonFailed))
+		})
+
+		It("never pushes a Secret", func() {
+			charts := &fakePublisher{}
+			_, events := execute(charts, smoothv1.Patch{
+				Kind: "Secret",
+				YAML: "apiVersion: v1\nkind: Secret\nmetadata:\n  name: chart-pr\n  namespace: default\nstringData:\n  a: b\n",
+			})
+			Expect(charts.calls).To(BeEmpty())
+			Expect(events).To(ContainSubstring("contains a Secret"))
+		})
+
+		It("proposes the chart later when the operator stopped before the push", func() {
+			charts := &fakePublisher{}
+			got, _ := execute(charts, configMap)
+			before := got.DeepCopy()
+			got.Status.Git = smoothv1.GitInfo{}
+			meta.SetStatusCondition(&got.Status.Conditions, metav1.Condition{
+				Type: conditionChartProposed, Status: metav1.ConditionFalse, Reason: reasonPending,
+				Message: "default/" + name + "/v1/chart/web.tgz",
+			})
+			Expect(k8sClient.Status().Patch(ctx, got, client.MergeFrom(before))).To(Succeed())
+
+			store := newFakeStagingStore()
+			Expect(store.Put(ctx, "default/"+name+"/v1/chart/web.tgz", []byte("chart"))).To(Succeed())
+			restarted := &fakePublisher{}
+			r := newReconciler()
+			r.Staging, r.Charts = store, restarted
+			for range 3 {
+				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+				Expect(err).NotTo(HaveOccurred())
+			}
+			Expect(restarted.calls).To(Equal([]chartpr.Change{{
+				Namespace: "default", Name: name, Version: "v1", Archive: []byte("chart"),
+			}}))
+			Expect(k8sClient.Get(ctx, key, got)).To(Succeed())
+			Expect(got.Status.State).To(Equal("Applied"))
+			Expect(got.Status.Git.Branch).To(Equal("smooth/v1"))
+		})
+
+		It("checks for a Secret in what ran, not in a later edit", func() {
+			charts := &fakePublisher{}
+			editOnResult = func() {
+				sa := &smoothv1.SmoothAction{}
+				Expect(k8sClient.Get(ctx, key, sa)).To(Succeed())
+				sa.Spec.Patches = []smoothv1.Patch{configMap}
+				Expect(k8sClient.Update(ctx, sa)).To(Succeed())
+			}
+			DeferCleanup(func() { editOnResult = nil })
+			execute(charts, smoothv1.Patch{
+				Kind: "Secret",
+				YAML: "apiVersion: v1\nkind: Secret\nmetadata:\n  name: chart-pr\n  namespace: default\nstringData:\n  a: b\n",
+			})
+			Expect(charts.calls).To(BeEmpty())
 		})
 	})
 

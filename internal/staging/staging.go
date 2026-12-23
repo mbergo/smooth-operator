@@ -56,8 +56,9 @@ type Store interface {
 // ErrNotFound is returned by Get when the key does not exist.
 var ErrNotFound = errors.New("object not found")
 
-// maxObjectBytes bounds what Get reads into memory.
-const maxObjectBytes = 1 << 20
+// maxObjectBytes bounds what Get reads into memory. A chart is a compressed copy
+// of patches that fit in one Kubernetes object, so it stays well below this.
+const maxObjectBytes = 4 << 20
 
 var versionRe = regexp.MustCompile(`^v(\d+)$`)
 

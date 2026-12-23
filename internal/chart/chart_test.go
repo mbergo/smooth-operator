@@ -100,3 +100,22 @@ func TestVerifyCatchesAChartThatRendersSomethingElse(t *testing.T) {
 		t.Error("expected a mismatch to be reported")
 	}
 }
+
+func TestHasSecret(t *testing.T) {
+	const service = "apiVersion: v1\nkind: Service\nmetadata:\n  name: a\n"
+	for name, tc := range map[string]struct {
+		manifest string
+		want     bool
+	}{
+		"service":    {service, false},
+		"secret":     {"apiVersion: v1\nkind: Secret\nmetadata:\n  name: a\n", true},
+		"list":       {"apiVersion: v1\nkind: List\nitems:\n- apiVersion: v1\n  kind: Secret\n", true},
+		"nested":     {"apiVersion: v1\nkind: List\nitems:\n- kind: List\n  items:\n  - kind: Secret\n", true},
+		"not a list": {"apiVersion: x/v1\nkind: Menu\nitems:\n- kind: Secret\n", false},
+		"broken":     {"a: [", true},
+	} {
+		if got := HasSecret([]string{service, tc.manifest}); got != tc.want {
+			t.Errorf("%s: got %v, want %v", name, got, tc.want)
+		}
+	}
+}

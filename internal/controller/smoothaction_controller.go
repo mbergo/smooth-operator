@@ -18,7 +18,9 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -32,6 +34,7 @@ import (
 	smoothv1 "github.com/mbergo/smooth-operator/api/v1"
 	"github.com/mbergo/smooth-operator/internal/executor"
 	"github.com/mbergo/smooth-operator/internal/planner"
+	"github.com/mbergo/smooth-operator/internal/staging"
 )
 
 // SmoothActionReconciler reconciles a SmoothAction object
@@ -40,6 +43,10 @@ type SmoothActionReconciler struct {
 	Scheme   *runtime.Scheme
 	Executor *executor.Executor
 	Recorder record.EventRecorder
+	// Staging, when set, records each execution's plan and result to an
+	// object-store "manobra" area, one immutable version per run. Nil disables
+	// staging (the controller then behaves as before).
+	Staging staging.Store
 }
 
 // +kubebuilder:rbac:groups=smooth.smooth.k8s.io,resources=smoothactions,verbs=get;list;watch;create;update;patch;delete
@@ -160,6 +167,11 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			return ctrl.Result{}, nil
 		}
 
+		// Stage the plan to the "manobra" bucket before touching the cluster, so
+		// the attempt is recorded under a fresh immutable version. A staging
+		// failure is surfaced but does not abort the apply.
+		stagedVersion := r.recordPlan(ctx, smoothAction, plan)
+
 		// Apply the plan through the executor and record the real outcome.
 		result, err := r.Executor.Execute(ctx, plan)
 		if err != nil {
@@ -198,6 +210,9 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			log.Info("SmoothAction errored", "errors", result.Errors)
 		}
 
+		// Stage the real result alongside the plan, under the same version.
+		r.recordResult(ctx, smoothAction, stagedVersion, result)
+
 		if err := r.Status().Update(ctx, smoothAction); err != nil {
 			log.Error(err, "Failed to update status after execution")
 			return ctrl.Result{}, err
@@ -209,6 +224,93 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// If we get here, unknown state
 	log.Info("SmoothAction in unknown state", "state", smoothAction.Status.State)
 	return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+}
+
+// recordPlan stages the plan, if staging is enabled, and reports the outcome as
+// an event. It returns the staged version, or "" if there is none.
+func (r *SmoothActionReconciler) recordPlan(ctx context.Context, sa *smoothv1.SmoothAction, plan *planner.Plan) string {
+	if r.Staging == nil {
+		return ""
+	}
+	version, err := r.stagePlan(ctx, sa, plan)
+	if err != nil {
+		logf.FromContext(ctx).Error(err, "Failed to stage plan")
+		r.Recorder.Event(sa, "Warning", "StagingFailed", fmt.Sprintf("Failed to stage plan: %v", err))
+		return version
+	}
+	r.Recorder.Event(sa, "Normal", "Staged",
+		fmt.Sprintf("Staged plan at %s/%s/%s", sa.Namespace, sa.Name, version))
+	return version
+}
+
+// recordResult stages the result next to the plan staged as version.
+func (r *SmoothActionReconciler) recordResult(ctx context.Context, sa *smoothv1.SmoothAction, version string, result *executor.ExecutionResult) {
+	if r.Staging == nil || version == "" {
+		return
+	}
+	if err := r.stageResult(ctx, sa, version, result); err != nil {
+		logf.FromContext(ctx).Error(err, "Failed to stage result")
+		r.Recorder.Event(sa, "Warning", "StagingFailed", fmt.Sprintf("Failed to stage result: %v", err))
+	}
+}
+
+// stagePlan writes plan.json and the raw manifests for this execution to the
+// staging bucket under a fresh version (e.g. "v1") and returns that version.
+func (r *SmoothActionReconciler) stagePlan(ctx context.Context, sa *smoothv1.SmoothAction, plan *planner.Plan) (string, error) {
+	base := fmt.Sprintf("%s/%s/", sa.Namespace, sa.Name)
+	version, err := staging.NextVersion(ctx, r.Staging, base)
+	if err != nil {
+		return "", err
+	}
+	vbase := base + version + "/"
+
+	manifests := make([]map[string]interface{}, 0, len(plan.Manifests))
+	for _, m := range plan.Manifests {
+		manifests = append(manifests, map[string]interface{}{
+			"kind":      m.Kind,
+			"name":      m.Name,
+			"namespace": m.Namespace,
+			"isNew":     m.IsNew,
+		})
+	}
+	planDoc := map[string]interface{}{
+		"chatRef":    sa.Spec.ChatRef,
+		"mode":       sa.Spec.Mode,
+		"approvedBy": sa.Spec.Approval.ApprovedBy,
+		"stagedAt":   metav1.Now().Format(time.RFC3339),
+		"manifests":  manifests,
+	}
+	doc, err := json.MarshalIndent(planDoc, "", "  ")
+	if err != nil {
+		return version, err
+	}
+	if err := r.Staging.Put(ctx, vbase+"plan.json", doc); err != nil {
+		return version, err
+	}
+	for i, patch := range sa.Spec.Patches {
+		key := fmt.Sprintf("%smanifests/%02d-%s.yaml", vbase, i, strings.ToLower(patch.Kind))
+		if err := r.Staging.Put(ctx, key, []byte(patch.YAML)); err != nil {
+			return version, err
+		}
+	}
+	return version, nil
+}
+
+// stageResult writes result.json for this execution under the given version.
+func (r *SmoothActionReconciler) stageResult(ctx context.Context, sa *smoothv1.SmoothAction, version string, result *executor.ExecutionResult) error {
+	vbase := fmt.Sprintf("%s/%s/%s/", sa.Namespace, sa.Name, version)
+	resultDoc := map[string]interface{}{
+		"success":          result.Success,
+		"rolledBack":       result.RolledBack,
+		"errors":           result.Errors,
+		"appliedResources": result.AppliedResources,
+		"finishedAt":       metav1.Now().Format(time.RFC3339),
+	}
+	doc, err := json.MarshalIndent(resultDoc, "", "  ")
+	if err != nil {
+		return err
+	}
+	return r.Staging.Put(ctx, vbase+"result.json", doc)
 }
 
 // SetupWithManager sets up the controller with the Manager.

@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -32,6 +33,39 @@ import (
 	smoothv1 "github.com/mbergo/smooth-operator/api/v1"
 	"github.com/mbergo/smooth-operator/internal/executor"
 )
+
+// fakeStagingStore is an in-memory staging.Store for asserting what the
+// reconciler writes to the "manobra" bucket, without reaching S3.
+type fakeStagingStore struct {
+	objects map[string][]byte
+}
+
+func newFakeStagingStore() *fakeStagingStore {
+	return &fakeStagingStore{objects: map[string][]byte{}}
+}
+
+func (f *fakeStagingStore) Put(_ context.Context, key string, data []byte) error {
+	f.objects[key] = data
+	return nil
+}
+
+func (f *fakeStagingStore) ChildPrefixes(_ context.Context, prefix string) ([]string, error) {
+	set := map[string]struct{}{}
+	for k := range f.objects {
+		if !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		rest := k[len(prefix):]
+		if i := strings.Index(rest, "/"); i >= 0 {
+			set[prefix+rest[:i+1]] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(set))
+	for p := range set {
+		out = append(out, p)
+	}
+	return out, nil
+}
 
 // configMapPatchYAML builds the YAML for a simple ConfigMap, the "simple patch"
 // used to prove the executor really applies the plan to the cluster.
@@ -103,8 +137,11 @@ var _ = Describe("SmoothAction Controller", func() {
 			}
 			Expect(k8sClient.Create(ctx, sa)).To(Succeed())
 
-			By("reconciling to completion")
-			reconcileUntilDone(ctx, newReconciler(), key)
+			By("reconciling to completion with staging enabled")
+			store := newFakeStagingStore()
+			r := newReconciler()
+			r.Staging = store
+			reconcileUntilDone(ctx, r, key)
 
 			By("verifying the ConfigMap was actually created in the cluster")
 			cm := &corev1.ConfigMap{}
@@ -116,6 +153,13 @@ var _ = Describe("SmoothAction Controller", func() {
 			Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
 			Expect(updated.Status.State).To(Equal("Applied"))
 			Expect(updated.Status.Git).To(Equal(smoothv1.GitInfo{}))
+
+			By("verifying plan and result were staged under v1")
+			base := "default/" + resourceName + "/v1/"
+			Expect(store.objects).To(HaveKey(base + "plan.json"))
+			Expect(store.objects).To(HaveKey(base + "result.json"))
+			Expect(store.objects).To(HaveKey(base + "manifests/00-configmap.yaml"))
+			Expect(string(store.objects[base+"result.json"])).To(ContainSubstring("\"success\": true"))
 		})
 	})
 
@@ -155,8 +199,11 @@ var _ = Describe("SmoothAction Controller", func() {
 			}
 			Expect(k8sClient.Create(ctx, sa)).To(Succeed())
 
-			By("reconciling")
-			reconcileUntilDone(ctx, newReconciler(), key)
+			By("reconciling with staging enabled")
+			store := newFakeStagingStore()
+			r := newReconciler()
+			r.Staging = store
+			reconcileUntilDone(ctx, r, key)
 
 			By("verifying the ConfigMap was NOT created")
 			cm := &corev1.ConfigMap{}
@@ -167,6 +214,9 @@ var _ = Describe("SmoothAction Controller", func() {
 			updated := &smoothv1.SmoothAction{}
 			Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
 			Expect(updated.Status.State).To(Equal("Proposed"))
+
+			By("verifying nothing was staged for an unapproved action")
+			Expect(store.objects).To(BeEmpty())
 		})
 	})
 })

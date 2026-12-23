@@ -38,6 +38,31 @@ import (
 	"github.com/mbergo/smooth-operator/internal/staging"
 )
 
+// stagingRetryDelay is the wait before a failed result or chart upload is
+// retried; it doubles after each attempt.
+var stagingRetryDelay = time.Second
+
+const stagingAttempts = 3
+
+// retryStaging runs op until it succeeds or stagingAttempts is reached. After a
+// successful apply the version is never revisited, so a brief bucket failure
+// would otherwise lose its result or chart for good.
+func retryStaging(ctx context.Context, op func() error) error {
+	delay := stagingRetryDelay
+	for attempt := 1; ; attempt++ {
+		err := op()
+		if err == nil || attempt == stagingAttempts {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(delay):
+		}
+		delay *= 2
+	}
+}
+
 // SmoothActionReconciler reconciles a SmoothAction object
 type SmoothActionReconciler struct {
 	client.Client
@@ -50,14 +75,14 @@ type SmoothActionReconciler struct {
 	Staging staging.Store
 }
 
-// +kubebuilder:rbac:groups=smooth.smooth.k8s.io,resources=smoothactions,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=smooth.smooth.k8s.io,resources=smoothactions/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=smooth.smooth.k8s.io,resources=smoothactions/finalizers,verbs=update
+// +kubebuilder:rbac:groups=smoothoperator.io,resources=smoothactions,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=smoothoperator.io,resources=smoothactions/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=smoothoperator.io,resources=smoothactions/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
-// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch
-// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch
-// +kubebuilder:rbac:groups=networking.k8s.io,resources=ingresses,verbs=get;list;watch;create;update;patch
-// +kubebuilder:rbac:groups=autoscaling,resources=horizontalpodautoscalers,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=ingresses,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=autoscaling,resources=horizontalpodautoscalers,verbs=get;list;watch;create;update;patch;delete
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
@@ -127,8 +152,6 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		if smoothAction.Spec.Approval.ApprovedBy != "" {
 			log.Info("Approval received, proceeding with execution",
 				"approvedBy", smoothAction.Spec.Approval.ApprovedBy)
-			r.Recorder.Event(smoothAction, "Normal", "Approved",
-				fmt.Sprintf("Approved by %s", smoothAction.Spec.Approval.ApprovedBy))
 		}
 	}
 
@@ -136,7 +159,23 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if (smoothAction.Spec.Mode == "auto" || smoothAction.Spec.Approval.ApprovedBy != "") &&
 		smoothAction.Status.State == "Proposed" {
 
+		// The read above comes from a cache that may lag behind our own last status
+		// write. Writing the status back unchanged is refused when it does, so an
+		// action that already ran is never executed again.
+		if err := r.Status().Update(ctx, smoothAction); err != nil {
+			if apierrors.IsConflict(err) {
+				log.Info("SmoothAction read was stale, retrying")
+				return ctrl.Result{RequeueAfter: time.Second}, nil
+			}
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		before := smoothAction.DeepCopy()
+
 		log.Info("Executing SmoothAction", "mode", smoothAction.Spec.Mode)
+		if smoothAction.Spec.Approval.ApprovedBy != "" {
+			r.Recorder.Event(smoothAction, "Normal", "Approved",
+				fmt.Sprintf("Approved by %s", smoothAction.Spec.Approval.ApprovedBy))
+		}
 
 		// Build an execution plan from the approved patches. Each patch's YAML is
 		// parsed and validated (and tagged new/update) by the planner's validator,
@@ -161,7 +200,7 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			smoothAction.Status.Errors = planErrors
 			r.Recorder.Event(smoothAction, "Warning", "Error",
 				fmt.Sprintf("Failed to build plan: %d error(s)", len(planErrors)))
-			if err := r.Status().Update(ctx, smoothAction); err != nil {
+			if err := r.saveOutcome(ctx, smoothAction, before); err != nil {
 				log.Error(err, "Failed to update status to Error")
 				return ctrl.Result{}, err
 			}
@@ -180,7 +219,7 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			smoothAction.Status.Errors = []string{err.Error()}
 			r.Recorder.Event(smoothAction, "Warning", "Error",
 				fmt.Sprintf("Execution failed: %v", err))
-			if uerr := r.Status().Update(ctx, smoothAction); uerr != nil {
+			if uerr := r.saveOutcome(ctx, smoothAction, before); uerr != nil {
 				log.Error(uerr, "Failed to update status to Error")
 				return ctrl.Result{}, uerr
 			}
@@ -214,7 +253,7 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		// Stage the real result alongside the plan, under the same version.
 		r.recordResult(ctx, smoothAction, stagedVersion, result)
 
-		if err := r.Status().Update(ctx, smoothAction); err != nil {
+		if err := r.saveOutcome(ctx, smoothAction, before); err != nil {
 			log.Error(err, "Failed to update status after execution")
 			return ctrl.Result{}, err
 		}
@@ -225,6 +264,13 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// If we get here, unknown state
 	log.Info("SmoothAction in unknown state", "state", smoothAction.Status.State)
 	return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+}
+
+// saveOutcome stores the status of a finished execution. It patches instead of
+// updating so that an edit made to the action during the run cannot discard the
+// outcome, which would execute the action a second time.
+func (r *SmoothActionReconciler) saveOutcome(ctx context.Context, sa, before *smoothv1.SmoothAction) error {
+	return client.IgnoreNotFound(r.Status().Patch(ctx, sa, client.MergeFrom(before)))
 }
 
 // recordPlan stages the plan, if staging is enabled, and reports the outcome as
@@ -251,9 +297,10 @@ func (r *SmoothActionReconciler) recordResult(ctx context.Context, sa *smoothv1.
 	if r.Staging == nil || version == "" {
 		return
 	}
-	if err := r.stageResult(ctx, sa, version, result); err != nil {
+	if err := retryStaging(ctx, func() error { return r.stageResult(ctx, sa, version, result) }); err != nil {
 		logf.FromContext(ctx).Error(err, "Failed to stage result")
 		r.Recorder.Event(sa, "Warning", "StagingFailed", fmt.Sprintf("Failed to stage result: %v", err))
+		return
 	}
 	if !result.Success {
 		return
@@ -338,7 +385,7 @@ func (r *SmoothActionReconciler) stageChart(ctx context.Context, sa *smoothv1.Sm
 		return "", err
 	}
 	key := fmt.Sprintf("%s/%s/%s/chart/%s", sa.Namespace, sa.Name, version, file)
-	return key, r.Staging.Put(ctx, key, archive)
+	return key, retryStaging(ctx, func() error { return r.Staging.Put(ctx, key, archive) })
 }
 
 // SetupWithManager sets up the controller with the Manager.

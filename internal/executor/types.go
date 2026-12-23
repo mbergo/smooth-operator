@@ -48,6 +48,7 @@ type ExecutionResult struct {
 
 // AppliedResource represents a successfully applied resource
 type AppliedResource struct {
+	APIVersion string
 	Kind      string
 	Name      string
 	Namespace string

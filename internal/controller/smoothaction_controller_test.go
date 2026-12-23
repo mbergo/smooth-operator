@@ -20,14 +20,17 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	smoothv1 "github.com/mbergo/smooth-operator/api/v1"
@@ -39,6 +42,9 @@ import (
 type fakeStagingStore struct {
 	objects map[string][]byte
 	failOn  string // Put fails for keys containing this, when set
+	// failTimes limits failOn to that many failures; 0 means it always fails.
+	failTimes int
+	failed    int
 }
 
 func newFakeStagingStore() *fakeStagingStore {
@@ -46,7 +52,9 @@ func newFakeStagingStore() *fakeStagingStore {
 }
 
 func (f *fakeStagingStore) Put(_ context.Context, key string, data []byte) error {
-	if f.failOn != "" && strings.Contains(key, f.failOn) {
+	if f.failOn != "" && strings.Contains(key, f.failOn) &&
+		(f.failTimes == 0 || f.failed < f.failTimes) {
+		f.failed++
 		return fmt.Errorf("put %q refused", key)
 	}
 	f.objects[key] = data
@@ -69,6 +77,32 @@ func (f *fakeStagingStore) ChildPrefixes(_ context.Context, prefix string) ([]st
 		out = append(out, p)
 	}
 	return out, nil
+}
+
+// staleClient serves an old copy of the SmoothAction, like an informer cache that
+// has not caught up yet.
+type staleClient struct {
+	client.Client
+	stale *smoothv1.SmoothAction
+}
+
+func (c *staleClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if sa, ok := obj.(*smoothv1.SmoothAction); ok {
+		c.stale.DeepCopyInto(sa)
+		return nil
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+// hookStore runs onPut before every write, to act in the middle of an execution.
+type hookStore struct {
+	*fakeStagingStore
+	onPut func(key string)
+}
+
+func (h *hookStore) Put(ctx context.Context, key string, data []byte) error {
+	h.onPut(key)
+	return h.fakeStagingStore.Put(ctx, key, data)
 }
 
 // configMapPatchYAML builds the YAML for a simple ConfigMap, the "simple patch"
@@ -199,6 +233,146 @@ var _ = Describe("SmoothAction Controller", func() {
 			Expect(updated.Status.State).To(Equal("Applied"))
 			Expect(store.objects).To(HaveLen(1))
 			Expect(store.objects).To(HaveKey("default/test-staging-fails/v1/plan.json"))
+		})
+	})
+
+	Context("When a later manifest fails", func() {
+		It("removes what it created and restores what it changed", func() {
+			ctx := context.Background()
+			key := types.NamespacedName{Name: "test-rollback", Namespace: "default"}
+			cmKey := types.NamespacedName{Name: "smooth-restored-cm", Namespace: "default"}
+			deployKey := types.NamespacedName{Name: "smooth-rolled-back", Namespace: "default"}
+
+			cm := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: cmKey.Name, Namespace: cmKey.Namespace},
+				Data:       map[string]string{"hello": "before"},
+			}
+			Expect(k8sClient.Create(ctx, cm)).To(Succeed())
+			deployment := fmt.Sprintf(`apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: %s
+  namespace: default
+spec:
+  selector: {matchLabels: {app: x}}
+  template:
+    metadata: {labels: {app: x}}
+    spec: {containers: [{name: x, image: x}]}
+`, deployKey.Name)
+			sa := &smoothv1.SmoothAction{
+				ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
+				Spec: smoothv1.SmoothActionSpec{
+					ChatRef:  "chat-rollback",
+					Mode:     "suggest",
+					Approval: smoothv1.ApprovalInfo{Required: true, ApprovedBy: "cap"},
+					Patches: []smoothv1.Patch{
+						{Kind: "ConfigMap", YAML: configMapPatchYAML(cmKey.Name)},
+						{Kind: "Deployment", YAML: deployment},
+						{Kind: "ConfigMap", YAML: strings.Replace(configMapPatchYAML("smooth-nowhere"),
+							"namespace: default", "namespace: does-not-exist", 1)},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, sa)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, sa))).To(Succeed())
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, cm))).To(Succeed())
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, &appsv1.Deployment{
+					ObjectMeta: metav1.ObjectMeta{Name: deployKey.Name, Namespace: deployKey.Namespace},
+				}))).To(Succeed())
+			})
+			reconcileUntilDone(ctx, newReconciler(), key)
+
+			updated := &smoothv1.SmoothAction{}
+			Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
+			Expect(updated.Status.State).To(Equal("RolledBack"))
+			err := k8sClient.Get(ctx, deployKey, &appsv1.Deployment{})
+			Expect(errors.IsNotFound(err)).To(BeTrue(), "the created Deployment must be gone")
+			restored := &corev1.ConfigMap{}
+			Expect(k8sClient.Get(ctx, cmKey, restored)).To(Succeed())
+			Expect(restored.Data).To(HaveKeyWithValue("hello", "before"))
+		})
+	})
+
+	Context("When an action could be executed twice", func() {
+		ctx := context.Background()
+		key := types.NamespacedName{Name: "test-once", Namespace: "default"}
+
+		BeforeEach(func() {
+			sa := &smoothv1.SmoothAction{
+				ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
+				Spec: smoothv1.SmoothActionSpec{
+					ChatRef:  "chat-once",
+					Mode:     "suggest",
+					Approval: smoothv1.ApprovalInfo{Required: true, ApprovedBy: "cap"},
+					Patches:  []smoothv1.Patch{{Kind: "ConfigMap", YAML: configMapPatchYAML("smooth-once-cm")}},
+				},
+			}
+			Expect(k8sClient.Create(ctx, sa)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(k8sClient.Delete(ctx, sa)).To(Succeed())
+				cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "smooth-once-cm", Namespace: "default"}}
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, cm))).To(Succeed())
+			})
+		})
+
+		It("does not run again when the cache still says Proposed", func() {
+			store := newFakeStagingStore()
+			r := newReconciler()
+			r.Staging = store
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			stale := &smoothv1.SmoothAction{}
+			Expect(k8sClient.Get(ctx, key, stale)).To(Succeed())
+			Expect(stale.Status.State).To(Equal("Proposed"))
+			reconcileUntilDone(ctx, r, key)
+
+			r.Client = &staleClient{Client: k8sClient, stale: stale}
+			_, _ = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(store.objects).To(HaveKey("default/test-once/v1/plan.json"))
+			Expect(store.objects).NotTo(HaveKey("default/test-once/v2/plan.json"))
+		})
+
+		It("keeps the outcome when the action is edited while it runs", func() {
+			store := &hookStore{fakeStagingStore: newFakeStagingStore()}
+			store.onPut = func(k string) {
+				if !strings.HasSuffix(k, "plan.json") {
+					return
+				}
+				sa := &smoothv1.SmoothAction{}
+				Expect(k8sClient.Get(ctx, key, sa)).To(Succeed())
+				sa.Annotations = map[string]string{"edited": "mid-run"}
+				Expect(k8sClient.Update(ctx, sa)).To(Succeed())
+			}
+			r := newReconciler()
+			r.Staging = store
+			reconcileUntilDone(ctx, r, key)
+
+			updated := &smoothv1.SmoothAction{}
+			Expect(k8sClient.Get(ctx, key, updated)).To(Succeed())
+			Expect(updated.Status.State).To(Equal("Applied"))
+			Expect(store.objects).NotTo(HaveKey("default/test-once/v2/plan.json"))
+		})
+	})
+
+	Context("When the bucket fails for a moment", func() {
+		It("retries and still stores the chart", func() {
+			ctx := context.Background()
+			stagingRetryDelay = time.Millisecond
+			DeferCleanup(func() { stagingRetryDelay = time.Second })
+			store := newFakeStagingStore()
+			store.failOn, store.failTimes = "chart/", 2
+			r := newReconciler()
+			r.Staging = store
+			sa := &smoothv1.SmoothAction{
+				ObjectMeta: metav1.ObjectMeta{Name: "flaky", Namespace: "default"},
+				Spec: smoothv1.SmoothActionSpec{
+					Patches: []smoothv1.Patch{{Kind: "ConfigMap", YAML: configMapPatchYAML("flaky")}},
+				},
+			}
+			r.recordResult(ctx, sa, "v1", &executor.ExecutionResult{Success: true})
+			Expect(store.failed).To(Equal(2))
+			Expect(store.objects).To(HaveKey("default/flaky/v1/chart/flaky-0.1.0.tgz"))
 		})
 	})
 

@@ -157,11 +157,12 @@ func TestPublishStopsWaitingForASilentServer(t *testing.T) {
 	auth.HostKeyCallback = gossh.InsecureIgnoreHostKey() //nolint:gosec // the server never answers
 	p := &Publisher{URL: "ssh://git@" + l.Addr().String() + "/charts.git", Auth: auth}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	c := change(t, "v1", "a") // built before the clock starts
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := p.Publish(ctx, change(t, "v1", "a"))
+		_, err := p.Publish(ctx, c)
 		done <- err
 	}()
 	select {

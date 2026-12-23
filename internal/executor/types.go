@@ -54,6 +54,10 @@ type AppliedResource struct {
 	Namespace string
 	Operation string // created, updated, unchanged
 	AppliedAt time.Time
+
+	// The object right before and right after the apply, for a rollback. before
+	// is nil when the resource was created.
+	before, after *unstructured.Unstructured
 }
 
 // RolloutStatus tracks the status of a Deployment rollout
@@ -123,10 +127,3 @@ func DefaultExecutorOptions() ExecutorOptions {
 		DryRunFirst:         true,
 	}
 }
-
-// BackupState stores the previous state for rollback
-type BackupState struct {
-	Resources map[string]*unstructured.Unstructured // Key: kind/namespace/name
-	CreatedAt time.Time
-}
-

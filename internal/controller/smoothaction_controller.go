@@ -48,6 +48,7 @@ const stagingAttempts = 3
 const (
 	// stateExecuting is the state of an action from its claim to its outcome.
 	stateExecuting = "Executing"
+	stateError     = "Error"
 	// conditionSpecExecuted is False when the current spec is not what was run.
 	conditionSpecExecuted = "SpecExecuted"
 )
@@ -141,10 +142,7 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	// Check if already in terminal state
-	if smoothAction.Status.State == "Applied" ||
-		smoothAction.Status.State == "RolledBack" ||
-		smoothAction.Status.State == "Declined" ||
-		smoothAction.Status.State == "Error" {
+	if isFinished(smoothAction.Status.State) {
 		log.Info("SmoothAction in terminal state", "state", smoothAction.Status.State)
 		return r.reportUnexecutedSpec(ctx, smoothAction)
 	}
@@ -152,12 +150,7 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// An execution runs within a single reconcile, so finding one in progress here
 	// means that the operator stopped half way through it.
 	if smoothAction.Status.State == stateExecuting {
-		smoothAction.Status.State = "Error"
-		smoothAction.Status.Errors = []string{"execution was interrupted because the operator stopped; " +
-			"the patches may be partly applied and were not retried"}
-		return r.updateFresh(ctx, smoothAction, func() {
-			r.Recorder.Event(smoothAction, "Warning", "Interrupted", smoothAction.Status.Errors[0])
-		})
+		return r.reportInterrupted(ctx, smoothAction)
 	}
 
 	// SUGGEST MODE: Wait for approval
@@ -217,7 +210,7 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		// A patch that will not parse or validate stops execution before the
 		// cluster is touched.
 		if len(planErrors) > 0 {
-			smoothAction.Status.State = "Error"
+			smoothAction.Status.State = stateError
 			smoothAction.Status.Errors = planErrors
 			r.Recorder.Event(smoothAction, "Warning", "Error",
 				fmt.Sprintf("Failed to build plan: %d error(s)", len(planErrors)))
@@ -236,7 +229,7 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		// Apply the plan through the executor and record the real outcome.
 		result, err := r.Executor.Execute(ctx, plan)
 		if err != nil {
-			smoothAction.Status.State = "Error"
+			smoothAction.Status.State = stateError
 			smoothAction.Status.Errors = []string{err.Error()}
 			r.Recorder.Event(smoothAction, "Warning", "Error",
 				fmt.Sprintf("Execution failed: %v", err))
@@ -265,7 +258,7 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 				fmt.Sprintf("Execution failed and was rolled back: %d error(s)", len(result.Errors)))
 			log.Info("SmoothAction rolled back", "errors", result.Errors)
 		default:
-			smoothAction.Status.State = "Error"
+			smoothAction.Status.State = stateError
 			r.Recorder.Event(smoothAction, "Warning", "Error",
 				fmt.Sprintf("Execution failed: %d error(s)", len(result.Errors)))
 			log.Info("SmoothAction errored", "errors", result.Errors)
@@ -285,6 +278,24 @@ func (r *SmoothActionReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// If we get here, unknown state
 	log.Info("SmoothAction in unknown state", "state", smoothAction.Status.State)
 	return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+}
+
+func isFinished(state string) bool {
+	switch state {
+	case "Applied", "RolledBack", "Declined", stateError:
+		return true
+	}
+	return false
+}
+
+// reportInterrupted ends an action whose execution was cut short. It is not
+// retried because its patches may be partly applied.
+func (r *SmoothActionReconciler) reportInterrupted(ctx context.Context, sa *smoothv1.SmoothAction) (ctrl.Result, error) {
+	message := "execution was interrupted because the operator stopped; " +
+		"the patches may be partly applied and were not retried"
+	sa.Status.State = stateError
+	sa.Status.Errors = []string{message}
+	return r.updateFresh(ctx, sa, func() { r.Recorder.Event(sa, "Warning", "Interrupted", message) })
 }
 
 // updateFresh writes the status only if the action was read at its latest version,

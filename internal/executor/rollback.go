@@ -21,12 +21,14 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -36,7 +38,7 @@ import (
 // else since the apply are kept; when they overlap with ours the rollback is
 // reported as failed instead of overwriting them.
 func (e *Executor) rollback(ctx context.Context, applied []AppliedResource) *RollbackResult {
-	log := log.FromContext(ctx)
+	logger := log.FromContext(ctx)
 	startTime := time.Now()
 	result := &RollbackResult{Success: true, Errors: []string{}}
 
@@ -51,15 +53,15 @@ func (e *Executor) rollback(ctx context.Context, applied []AppliedResource) *Rol
 		if err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("Failed to roll back %s: %v", key, err))
 			result.Success = false
-			log.Error(err, "Rollback failed", "resource", key)
+			logger.Error(err, "Rollback failed", "resource", key)
 			continue
 		}
 		result.RolledBackCount++
-		log.Info("Rolled back", "resource", key)
+		logger.Info("Rolled back", "resource", key)
 	}
 
 	result.RollbackTime = time.Since(startTime)
-	log.Info("Rollback complete",
+	logger.Info("Rollback complete",
 		"success", result.Success,
 		"rolledBack", result.RolledBackCount,
 		"errors", len(result.Errors),
@@ -67,6 +69,16 @@ func (e *Executor) rollback(ctx context.Context, applied []AppliedResource) *Rol
 	)
 	return result
 }
+
+// deleteTimeout is how long a rollback waits for a deleted resource to be gone.
+var deleteTimeout = 30 * time.Second
+
+// revisionAnnotation is numbered by the Deployment controller on every rollout.
+const revisionAnnotation = "deployment.kubernetes.io/revision"
+
+const deletePollInterval = 50 * time.Millisecond
+
+var errReplaced = errors.New("it was replaced by someone else")
 
 // getLive reads the current version of an applied resource, and refuses one that
 // was deleted and created again by someone else.
@@ -77,7 +89,7 @@ func (e *Executor) getLive(ctx context.Context, res AppliedResource) (*unstructu
 		return nil, err
 	}
 	if live.GetUID() != res.after.GetUID() {
-		return nil, errors.New("it was replaced by someone else")
+		return nil, errReplaced
 	}
 	return live, nil
 }
@@ -88,12 +100,28 @@ func (e *Executor) undoCreate(ctx context.Context, res AppliedResource) error {
 	if err != nil {
 		return client.IgnoreNotFound(err)
 	}
-	if edited := changedPaths(createdContent(res.after), createdContent(live), ""); len(edited) > 0 {
+	autoscaled := isAutoscaled(live)
+	edited := changedPaths(createdContent(res.after, autoscaled), createdContent(live, autoscaled), "")
+	if len(edited) > 0 {
 		return fmt.Errorf("someone else changed %s", strings.Join(edited, ", "))
 	}
 	uid, version := live.GetUID(), live.GetResourceVersion()
-	return client.IgnoreNotFound(e.client.Delete(ctx, live,
-		client.Preconditions{UID: &uid, ResourceVersion: &version}))
+	err = e.client.Delete(ctx, live, client.Preconditions{UID: &uid, ResourceVersion: &version})
+	if err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	// Finalizers can hold the resource after the delete is accepted.
+	err = wait.PollUntilContextTimeout(ctx, deletePollInterval, deleteTimeout, true, func(ctx context.Context) (bool, error) {
+		_, err := e.getLive(ctx, res)
+		if apierrors.IsNotFound(err) || errors.Is(err, errReplaced) {
+			return true, nil
+		}
+		return false, err
+	})
+	if wait.Interrupted(err) {
+		return errors.New("it is still being deleted")
+	}
+	return err
 }
 
 // undoUpdate puts back the fields changed by the plan and leaves the rest alone.
@@ -105,7 +133,7 @@ func (e *Executor) undoUpdate(ctx context.Context, res AppliedResource) error {
 		}
 		return err
 	}
-	merged, conflicts := revert(content(res.before), content(res.after), content(live), "")
+	merged, conflicts := revert(withoutRevision(content(res.before)), withoutRevision(content(res.after)), content(live), "")
 	restored := live.DeepCopy()
 	setContent(restored, merged.(map[string]interface{}))
 	if !reflect.DeepEqual(restored.Object, live.Object) {
@@ -119,6 +147,8 @@ func (e *Executor) undoUpdate(ctx context.Context, res AppliedResource) error {
 	return nil
 }
 
+const metadataField = "metadata"
+
 // userMetadata lists the metadata a manifest can meaningfully set. Everything
 // else in metadata belongs to the API server.
 var userMetadata = []string{"labels", "annotations", "finalizers", "ownerReferences"}
@@ -129,7 +159,7 @@ func content(obj *unstructured.Unstructured) map[string]interface{} {
 	for k, v := range obj.DeepCopy().Object {
 		switch k {
 		case "apiVersion", "kind", "status":
-		case "metadata":
+		case metadataField:
 			all, _ := v.(map[string]interface{})
 			kept := map[string]interface{}{}
 			for _, field := range userMetadata {
@@ -148,16 +178,16 @@ func content(obj *unstructured.Unstructured) map[string]interface{} {
 // setContent replaces the parts of obj returned by content.
 func setContent(obj *unstructured.Unstructured, wanted map[string]interface{}) {
 	for k := range content(obj) {
-		if k != "metadata" {
+		if k != metadataField {
 			delete(obj.Object, k)
 		}
 	}
-	metadata := obj.Object["metadata"].(map[string]interface{})
+	metadata := obj.Object[metadataField].(map[string]interface{})
 	for _, field := range userMetadata {
 		delete(metadata, field)
 	}
 	for k, v := range wanted {
-		if k != "metadata" {
+		if k != metadataField {
 			obj.Object[k] = v
 			continue
 		}
@@ -167,17 +197,41 @@ func setContent(obj *unstructured.Unstructured, wanted map[string]interface{}) {
 	}
 }
 
+func withoutRevision(content map[string]interface{}) map[string]interface{} {
+	unstructured.RemoveNestedField(content, metadataField, "annotations", revisionAnnotation)
+	if annotations, _, _ := unstructured.NestedMap(content, metadataField, "annotations"); len(annotations) == 0 {
+		unstructured.RemoveNestedField(content, metadataField, "annotations")
+	}
+	return content
+}
+
 // createdContent is content without what cluster controllers write by themselves
 // on a new resource, which must not count as an edit by someone else.
-func createdContent(obj *unstructured.Unstructured) map[string]interface{} {
-	out := content(obj)
-	unstructured.RemoveNestedField(out, "metadata", "finalizers")
-	unstructured.RemoveNestedField(out, "metadata", "annotations", "deployment.kubernetes.io/revision")
-	if annotations, _, _ := unstructured.NestedMap(out, "metadata", "annotations"); len(annotations) == 0 {
-		unstructured.RemoveNestedField(out, "metadata", "annotations")
+func createdContent(obj *unstructured.Unstructured, autoscaled bool) map[string]interface{} {
+	out := withoutRevision(content(obj))
+	finalizers := slices.DeleteFunc(obj.GetFinalizers(), func(f string) bool {
+		return f == "service.kubernetes.io/load-balancer-cleanup"
+	})
+	unstructured.RemoveNestedField(out, metadataField, "finalizers")
+	if len(finalizers) > 0 {
+		_ = unstructured.SetNestedStringSlice(out, finalizers, metadataField, "finalizers")
 	}
-	unstructured.RemoveNestedField(out, "spec", "replicas") // set by autoscalers
+	if autoscaled {
+		unstructured.RemoveNestedField(out, "spec", "replicas")
+	}
 	return out
+}
+
+// isAutoscaled tells whether the current replica count was set by a
+// HorizontalPodAutoscaler, as opposed to a person.
+func isAutoscaled(obj *unstructured.Unstructured) bool {
+	for _, f := range obj.GetManagedFields() {
+		if f.Subresource == "scale" && f.Manager == "kube-controller-manager" &&
+			f.FieldsV1 != nil && strings.Contains(string(f.FieldsV1.Raw), `"f:replicas"`) {
+			return true
+		}
+	}
+	return false
 }
 
 // absent stands for a field that is not there.
@@ -228,14 +282,18 @@ func join(path, key string) string {
 }
 
 // revert undoes on live the change from before to after. A field that live holds
-// with a third value is kept and returned as a conflict. Lists count as a single
-// value.
+// with a third value is kept and returned as a conflict. Lists of named elements,
+// such as containers, are compared by name; any other list is a single value.
 func revert(before, after, live interface{}, path string) (interface{}, []string) {
 	switch {
 	case reflect.DeepEqual(before, after), reflect.DeepEqual(live, before):
 		return live, nil
 	case reflect.DeepEqual(live, after):
 		return before, nil
+	}
+	if b, a, l, ok := byName(before, after, live); ok {
+		merged, conflicts := revert(b, a, l, path)
+		return namedList(merged, live, before), conflicts
 	}
 	keys, ok := sortedKeys(before, after, live)
 	if !ok {
@@ -254,6 +312,58 @@ func revert(before, after, live interface{}, path string) (interface{}, []string
 		return absent{}, conflicts
 	}
 	return out, conflicts
+}
+
+// elementNames returns the names of the elements of a list, or false if it is not
+// a list of uniquely named maps.
+func elementNames(v interface{}) ([]string, bool) {
+	list, ok := v.([]interface{})
+	if !ok {
+		return nil, false
+	}
+	names := make([]string, 0, len(list))
+	for _, element := range list {
+		name, ok := field(element, "name").(string)
+		if !ok || slices.Contains(names, name) {
+			return nil, false
+		}
+		names = append(names, name)
+	}
+	return names, true
+}
+
+// byName turns three lists of named elements into maps keyed by name.
+func byName(before, after, live interface{}) (b, a, l map[string]interface{}, ok bool) {
+	maps := make([]map[string]interface{}, 0, 3)
+	for _, v := range []interface{}{before, after, live} {
+		names, ok := elementNames(v)
+		if !ok {
+			return nil, nil, nil, false
+		}
+		m := map[string]interface{}{}
+		for i, name := range names {
+			m[name] = v.([]interface{})[i]
+		}
+		maps = append(maps, m)
+	}
+	return maps[0], maps[1], maps[2], true
+}
+
+// namedList turns a map keyed by name back into a list, in the order of live and
+// then of before.
+func namedList(merged, live, before interface{}) []interface{} {
+	out := []interface{}{}
+	seen := map[string]bool{}
+	for _, order := range []interface{}{live, before} {
+		names, _ := elementNames(order)
+		for _, name := range names {
+			if element := field(merged, name); !seen[name] && !isAbsent(element) {
+				out = append(out, element)
+				seen[name] = true
+			}
+		}
+	}
+	return out
 }
 
 // changedPaths lists the fields that differ between two values.

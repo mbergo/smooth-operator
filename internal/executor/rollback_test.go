@@ -67,6 +67,11 @@ func TestRevertNamedLists(t *testing.T) {
 			`{"containers":[{"name":"app","image":"app:3"},{"name":"side","image":"side:1"}]}`,
 			[]string{"containers.app.image"},
 		},
+		"order changed and another container edited": {
+			before, `{"containers":[{"name":"side","image":"side:1"},{"name":"app","image":"app:1"}]}`,
+			`{"containers":[{"name":"side","image":"side:2"},{"name":"app","image":"app:1"}]}`,
+			`{"containers":[{"name":"app","image":"app:1"},{"name":"side","image":"side:2"}]}`, nil,
+		},
 		"list without names": {
 			`{"args":["a"]}`, `{"args":["b"]}`, `{"args":["c"]}`, `{"args":["c"]}`, []string{"args"},
 		},
@@ -179,5 +184,17 @@ func TestUndoUpdateIgnoresRevision(t *testing.T) {
 	}
 	if got := live.GetAnnotations()[revisionAnnotation]; got != "2" {
 		t.Errorf("got revision %q, want it left at 2", got)
+	}
+}
+
+func TestRevisionOnlyIgnoredOnDeployments(t *testing.T) {
+	obj := deployment(nil)
+	obj.SetAnnotations(map[string]string{revisionAnnotation: "1"})
+	for kind, want := range map[string]bool{"Deployment": false, "Service": true} {
+		obj.SetKind(kind)
+		_, found, _ := unstructured.NestedString(withoutRevision(obj), "metadata", "annotations", revisionAnnotation)
+		if found != want {
+			t.Errorf("%s: annotation kept is %v, want %v", kind, found, want)
+		}
 	}
 }

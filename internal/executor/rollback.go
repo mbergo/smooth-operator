@@ -133,7 +133,7 @@ func (e *Executor) undoUpdate(ctx context.Context, res AppliedResource) error {
 		}
 		return err
 	}
-	merged, conflicts := revert(withoutRevision(content(res.before)), withoutRevision(content(res.after)), content(live), "")
+	merged, conflicts := revert(withoutRevision(res.before), withoutRevision(res.after), content(live), "")
 	restored := live.DeepCopy()
 	setContent(restored, merged.(map[string]interface{}))
 	if !reflect.DeepEqual(restored.Object, live.Object) {
@@ -197,18 +197,23 @@ func setContent(obj *unstructured.Unstructured, wanted map[string]interface{}) {
 	}
 }
 
-func withoutRevision(content map[string]interface{}) map[string]interface{} {
-	unstructured.RemoveNestedField(content, metadataField, "annotations", revisionAnnotation)
-	if annotations, _, _ := unstructured.NestedMap(content, metadataField, "annotations"); len(annotations) == 0 {
-		unstructured.RemoveNestedField(content, metadataField, "annotations")
+// withoutRevision is content without the revision number of a Deployment.
+func withoutRevision(obj *unstructured.Unstructured) map[string]interface{} {
+	out := content(obj)
+	if obj.GetKind() != "Deployment" {
+		return out
 	}
-	return content
+	unstructured.RemoveNestedField(out, metadataField, "annotations", revisionAnnotation)
+	if annotations, _, _ := unstructured.NestedMap(out, metadataField, "annotations"); len(annotations) == 0 {
+		unstructured.RemoveNestedField(out, metadataField, "annotations")
+	}
+	return out
 }
 
 // createdContent is content without what cluster controllers write by themselves
 // on a new resource, which must not count as an edit by someone else.
 func createdContent(obj *unstructured.Unstructured, autoscaled bool) map[string]interface{} {
-	out := withoutRevision(content(obj))
+	out := withoutRevision(obj)
 	finalizers := slices.DeleteFunc(obj.GetFinalizers(), func(f string) bool {
 		return f == "service.kubernetes.io/load-balancer-cleanup"
 	})
@@ -293,6 +298,11 @@ func revert(before, after, live interface{}, path string) (interface{}, []string
 	}
 	if b, a, l, ok := byName(before, after, live); ok {
 		merged, conflicts := revert(b, a, l, path)
+		// The order is ours to put back unless someone else changed it too.
+		liveNames, _ := elementNames(live)
+		if afterNames, _ := elementNames(after); slices.Equal(liveNames, afterNames) {
+			return namedList(merged, before, live), conflicts
+		}
 		return namedList(merged, live, before), conflicts
 	}
 	keys, ok := sortedKeys(before, after, live)
@@ -349,12 +359,12 @@ func byName(before, after, live interface{}) (b, a, l map[string]interface{}, ok
 	return maps[0], maps[1], maps[2], true
 }
 
-// namedList turns a map keyed by name back into a list, in the order of live and
-// then of before.
-func namedList(merged, live, before interface{}) []interface{} {
+// namedList turns a map keyed by name back into a list, in the order of first and
+// then of second.
+func namedList(merged, first, second interface{}) []interface{} {
 	out := []interface{}{}
 	seen := map[string]bool{}
-	for _, order := range []interface{}{live, before} {
+	for _, order := range []interface{}{first, second} {
 		names, _ := elementNames(order)
 		for _, name := range names {
 			if element := field(merged, name); !seen[name] && !isAbsent(element) {

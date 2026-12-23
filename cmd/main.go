@@ -39,11 +39,12 @@ import (
 	smoothv1 "github.com/mbergo/smooth-operator/api/v1"
 	"github.com/mbergo/smooth-operator/internal/collector"
 	"github.com/mbergo/smooth-operator/internal/controller"
+	"github.com/mbergo/smooth-operator/internal/executor"
 	"github.com/mbergo/smooth-operator/internal/llm"
 	"github.com/mbergo/smooth-operator/internal/logs"
 	"github.com/mbergo/smooth-operator/internal/metrics"
 	"github.com/mbergo/smooth-operator/internal/planner"
-	"github.com/mbergo/smooth-operator/internal/executor"
+	"github.com/mbergo/smooth-operator/internal/staging"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -270,13 +271,30 @@ func main() {
 		"enableRollback", executorOptions.EnableRollback,
 	)
 
+	// 8b. Staging store (S3/SeaweedFS) for the "manobra" area, optional.
+	stagingStore, err := staging.NewFromEnv()
+	if err != nil {
+		setupLog.Error(err, "unable to configure staging store")
+		os.Exit(1)
+	}
+	if stagingStore != nil {
+		setupLog.Info("🪣  Staging store initialized",
+			"endpoint", stagingStore.Endpoint, "bucket", stagingStore.Bucket)
+	} else {
+		setupLog.Info("🪣  Staging store disabled (S3_BUCKET/credentials not set)")
+	}
+
 	// 9. Setup SmoothAction Controller
-	if err := (&controller.SmoothActionReconciler{
+	smoothReconciler := &controller.SmoothActionReconciler{
 		Client:   mgr.GetClient(),
 		Scheme:   mgr.GetScheme(),
 		Executor: executorEngine,
 		Recorder: mgr.GetEventRecorderFor("smooth-operator"),
-	}).SetupWithManager(mgr); err != nil {
+	}
+	if stagingStore != nil {
+		smoothReconciler.Staging = stagingStore
+	}
+	if err := smoothReconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "SmoothAction")
 		os.Exit(1)
 	}

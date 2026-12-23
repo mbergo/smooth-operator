@@ -199,7 +199,7 @@ func (r *ChatSessionReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 				profile, err = r.Profiler.Profile(ctx, chatSession.Spec.Metadata.GitRepo, chatSession.Spec.Metadata.GitPath)
 				if err != nil {
 					log.Error(err, "Failed to profile the repository, planning without it")
-					profileNote = "; repository could not be read, plan uses the cluster only"
+					profileNote = "; no repository profile, plan uses the cluster only"
 				} else {
 					log.Info("Repository profiled", "systemType", profile.SystemType, "commit", profile.Commit)
 					profileNote = "; system: " + profile.SystemType

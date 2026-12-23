@@ -28,11 +28,13 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	git "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/go-git/go-git/v5/plumbing/transport/client"
@@ -46,7 +48,9 @@ const (
 	maxMessageBytes   = 300
 	maxDocBytes       = 4096
 	maxHotDirs        = 15
-	maxCloneBytes     = 128 << 20
+	// maxDiffEntries bounds the memory one commit can take.
+	maxDiffEntries = 5000
+	maxCloneBytes  = 128 << 20
 	// maxLogBytes keeps the history well inside the context of the LLM.
 	maxLogBytes  = 48 << 10
 	shortHashLen = 10
@@ -89,8 +93,43 @@ type History struct {
 
 // GitSource reads repositories over HTTPS.
 type GitSource struct {
-	// GitHubToken is sent to github.com only. Empty means anonymous access.
+	// GitHubToken is only sent for the github.com repositories in Private.
 	GitHubToken string
+	// Private lists what may be read with the token, as host/owner or
+	// host/owner/repo. Whoever can create a ChatSession gets to use it, so it is
+	// empty unless an administrator fills it in.
+	Private []string
+}
+
+// profileScheme keeps the limits below away from every other Git operation of
+// the process: go-git picks its transport by URL scheme, for all callers.
+const (
+	profileScheme = "repoprofile"
+	httpsScheme   = "https"
+)
+
+type profileTransport struct{ transport.Transport }
+
+func (t profileTransport) NewUploadPackSession(ep *transport.Endpoint, auth transport.AuthMethod) (transport.UploadPackSession, error) {
+	https := *ep
+	https.Protocol = httpsScheme
+	return t.Transport.NewUploadPackSession(&https, auth)
+}
+
+func cloneURL(repoURL string) string {
+	if rest, ok := strings.CutPrefix(repoURL, "https://"); ok {
+		return profileScheme + "://" + rest
+	}
+	return repoURL
+}
+
+type budgetKey struct{}
+
+// withBudget gives all the downloads made with the context one shared limit.
+func withBudget(ctx context.Context, n int64) context.Context {
+	left := &atomic.Int64{}
+	left.Store(n)
+	return context.WithValue(ctx, budgetKey{}, left)
 }
 
 // cappedTransport stops a huge repository from filling the disk.
@@ -98,31 +137,55 @@ type cappedTransport struct{ base http.RoundTripper }
 
 type cappedBody struct {
 	io.ReadCloser
-	left int64
+	left *atomic.Int64
 }
 
 func (b *cappedBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
-	b.left -= int64(n)
-	if b.left < 0 {
-		return 0, fmt.Errorf("repository is larger than %d MiB", maxCloneBytes>>20)
+	if b.left.Add(-int64(n)) < 0 {
+		return 0, errors.New("repository is too large to profile")
 	}
 	return n, err
 }
 
 func (t cappedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	left, ok := req.Context().Value(budgetKey{}).(*atomic.Int64)
+	if !ok {
+		return nil, errors.New("repository download has no size limit")
+	}
 	resp, err := t.base.RoundTrip(req)
 	if err != nil {
 		return nil, err
 	}
-	resp.Body = &cappedBody{ReadCloser: resp.Body, left: maxCloneBytes}
+	resp.Body = &cappedBody{ReadCloser: resp.Body, left: left}
 	return resp, nil
 }
 
+// sameHost refuses redirects that leave the approved host or drop HTTPS.
+func sameHost(req *http.Request, via []*http.Request) error {
+	if len(via) >= 5 || req.URL.Scheme != httpsScheme || !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+		return errors.New("repository redirects somewhere else")
+	}
+	return nil
+}
+
 func init() {
-	client.InstallProtocol("https", githttp.NewClient(&http.Client{
-		Transport: cappedTransport{base: http.DefaultTransport},
-	}))
+	client.InstallProtocol(profileScheme, profileTransport{githttp.NewClient(&http.Client{
+		Transport:     cappedTransport{base: http.DefaultTransport},
+		CheckRedirect: sameHost,
+	})})
+}
+
+// matches reports whether a normalized URL is one of the entries, or under one.
+func matches(repoURL string, entries []string) bool {
+	name := strings.ToLower(strings.TrimPrefix(repoURL, "https://"))
+	for _, e := range entries {
+		e = strings.ToLower(strings.Trim(strings.TrimSpace(e), "/"))
+		if e != "" && (name == e || strings.HasPrefix(name, e+"/")) {
+			return true
+		}
+	}
+	return false
 }
 
 var scpURL = regexp.MustCompile(`^[\w.-]+@([\w.-]+):(.+)$`)
@@ -140,21 +203,28 @@ func NormalizeURL(raw string) (string, error) {
 		return "", errors.New("gitRepo is not a valid URL")
 	}
 	switch u.Scheme {
-	case "https":
+	case httpsScheme:
+		if u.Port() == "443" {
+			u.Host = u.Hostname()
+		}
 	case "ssh":
 		u.Host = u.Hostname()
 	default:
 		return "", errors.New("gitRepo must be an HTTPS or SSH URL")
 	}
-	p := strings.TrimSuffix(strings.Trim(path.Clean("/"+u.Path), "/"), ".git")
+	u.Host = strings.ToLower(u.Host)
+	p := strings.Trim(path.Clean("/"+u.Path), "/")
+	if u.Host == "github.com" { // elsewhere the suffix can be part of the path
+		p = strings.TrimSuffix(p, ".git")
+	}
 	if u.Host == "" || p == "" {
 		return "", errors.New("gitRepo must include a host and a path")
 	}
-	return "https://" + strings.ToLower(u.Host) + "/" + p, nil
+	return "https://" + u.Host + "/" + p, nil
 }
 
 func (g *GitSource) auth(repoURL string) transport.AuthMethod {
-	if g.GitHubToken == "" || !strings.HasPrefix(repoURL, "https://github.com/") {
+	if g.GitHubToken == "" || !strings.HasPrefix(repoURL, "https://github.com/") || !matches(repoURL, g.Private) {
 		return nil
 	}
 	return &githttp.BasicAuth{Username: "x-access-token", Password: g.GitHubToken}
@@ -162,8 +232,8 @@ func (g *GitSource) auth(repoURL string) transport.AuthMethod {
 
 // Head returns the commit the default branch points to, without cloning.
 func (g *GitSource) Head(ctx context.Context, repoURL string) (string, error) {
-	remote := git.NewRemote(memory.NewStorage(), &config.RemoteConfig{Name: "origin", URLs: []string{repoURL}})
-	refs, err := remote.ListContext(ctx, &git.ListOptions{Auth: g.auth(repoURL)})
+	remote := git.NewRemote(memory.NewStorage(), &config.RemoteConfig{Name: "origin", URLs: []string{cloneURL(repoURL)}})
+	refs, err := remote.ListContext(withBudget(ctx, maxCloneBytes), &git.ListOptions{Auth: g.auth(repoURL)})
 	if err != nil {
 		return "", fmt.Errorf("list refs: %w", err)
 	}
@@ -190,8 +260,8 @@ func (g *GitSource) History(ctx context.Context, repoURL, gitPath string) (*Hist
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 
-	repo, err := git.PlainCloneContext(ctx, dir, true, &git.CloneOptions{
-		URL: repoURL, Auth: g.auth(repoURL), Depth: maxCommits, SingleBranch: true, Tags: git.NoTags,
+	repo, err := git.PlainCloneContext(withBudget(ctx, maxCloneBytes), dir, true, &git.CloneOptions{
+		URL: cloneURL(repoURL), Auth: g.auth(repoURL), Depth: maxCommits, SingleBranch: true, Tags: git.NoTags,
 	})
 	if err != nil {
 		return nil, "", fmt.Errorf("clone: %w", err)
@@ -260,7 +330,7 @@ func (h *History) walk(ctx context.Context, repo *git.Repository, head *object.C
 		// Merges repeat what their branch already shows, and at the shallow edge
 		// the diff is unknown.
 		if len(c.ParentHashes) == 0 || (len(c.ParentHashes) == 1 && firstParent != nil) {
-			files, err := changedFiles(ctx, firstParent, c)
+			files, complete, err := changedFiles(firstParent, c)
 			if err != nil {
 				return fmt.Errorf("diff %s: %w", c.Hash, err)
 			}
@@ -272,8 +342,11 @@ func (h *History) walk(ctx context.Context, repo *git.Repository, head *object.C
 				dirs[d]++
 			}
 			if len(files) > maxFilesPerCommit {
-				files = append(files[:maxFilesPerCommit:maxFilesPerCommit],
-					fmt.Sprintf("(+%d more)", len(files)-maxFilesPerCommit))
+				more := fmt.Sprintf("(+%d more)", len(files)-maxFilesPerCommit)
+				if !complete {
+					more = "(and many more)"
+				}
+				files = append(files[:maxFilesPerCommit:maxFilesPerCommit], more)
 			}
 			entry.Files = files
 		}
@@ -296,31 +369,86 @@ func (h *History) walk(ctx context.Context, repo *git.Repository, head *object.C
 	return nil
 }
 
-func changedFiles(ctx context.Context, parent, c *object.Commit) ([]string, error) {
+// changedFiles lists the files a commit changed. It gives up on the rest, and
+// says so, once the commit has more than maxDiffEntries changes.
+func changedFiles(parent, c *object.Commit) (files []string, complete bool, err error) {
 	to, err := c.Tree()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var from *object.Tree
 	if parent != nil {
 		if from, err = parent.Tree(); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
-	changes, err := object.DiffTreeContext(ctx, from, to)
-	if err != nil {
-		return nil, err
+	d := &treeDiff{left: maxDiffEntries}
+	if err := d.walk(from, to, ""); err != nil {
+		return nil, false, err
 	}
-	files := make([]string, 0, len(changes))
-	for _, ch := range changes {
-		name := ch.To.Name
-		if name == "" {
-			name = ch.From.Name
+	sort.Strings(d.files)
+	return d.files, d.left > 0, nil
+}
+
+// treeDiff compares trees while walking them. go-git's own diff builds the whole
+// list of changes first, which a small but hostile repository can make enormous.
+type treeDiff struct {
+	files []string
+	left  int
+}
+
+func (d *treeDiff) walk(from, to *object.Tree, dir string) error {
+	old := map[string]object.TreeEntry{}
+	if from != nil {
+		for _, e := range from.Entries {
+			old[e.Name] = e
 		}
-		files = append(files, name)
 	}
-	sort.Strings(files)
-	return files, nil
+	if to != nil {
+		for _, e := range to.Entries {
+			o, existed := old[e.Name]
+			delete(old, e.Name)
+			if existed && o.Hash == e.Hash && o.Mode == e.Mode {
+				continue
+			}
+			if err := d.entry(from, to, dir, e.Name, o.Mode == filemode.Dir, e.Mode == filemode.Dir, existed, true); err != nil {
+				return err
+			}
+		}
+	}
+	for name, o := range old {
+		if err := d.entry(from, to, dir, name, o.Mode == filemode.Dir, false, true, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *treeDiff) entry(from, to *object.Tree, dir, name string, oldDir, newDir, existed, exists bool) error {
+	if d.left <= 0 {
+		return nil
+	}
+	d.left--
+	full := path.Join(dir, name)
+	if (existed && !oldDir) || (exists && !newDir) {
+		d.files = append(d.files, full)
+	}
+	if !oldDir && !newDir {
+		return nil
+	}
+	var a, b *object.Tree
+	var err error
+	if oldDir {
+		if a, err = from.Tree(name); err != nil {
+			return err
+		}
+	}
+	if newDir {
+		if b, err = to.Tree(name); err != nil {
+			return err
+		}
+	}
+	return d.walk(a, b, full)
 }
 
 // readDocs reads the known files at the root and in the app's own directory.

@@ -37,8 +37,12 @@ const (
 	UnknownSystem = "unknown"
 
 	// cacheVersion changes when a stored profile should no longer be reused.
-	cacheVersion   = "p1"
+	cacheVersion   = "p2"
 	profileTimeout = 3 * time.Minute
+
+	maxClaims    = 5
+	maxClaimLen  = 200
+	maxSystemLen = 60
 )
 
 // Claim is one statement about the system. Evidence holds commit hashes or the
@@ -79,7 +83,14 @@ type Profiler struct {
 	Summarizer Summarizer
 	// Store is optional. Without it, every call reads the repository again.
 	Store staging.Store
+	// Allowed lists what may be read, as host, host/owner or host/owner/repo.
+	// Empty means DefaultAllowed. Without a list, whoever creates a ChatSession
+	// could make the operator call any address it can reach.
+	Allowed []string
 }
+
+// DefaultAllowed is used when no list is configured.
+var DefaultAllowed = []string{"github.com"}
 
 // Profile returns the profile of a repository, reading it again only when its
 // default branch has moved.
@@ -90,6 +101,13 @@ func (p *Profiler) Profile(ctx context.Context, rawURL, gitPath string) (*Profil
 	repoURL, err := NormalizeURL(rawURL)
 	if err != nil {
 		return nil, err
+	}
+	allowed := p.Allowed
+	if len(allowed) == 0 {
+		allowed = DefaultAllowed
+	}
+	if !matches(repoURL, allowed) {
+		return nil, errors.New("gitRepo is not in the list of repositories the operator may read")
 	}
 	if p.Store != nil {
 		head, err := p.Source.Head(ctx, repoURL)
@@ -154,7 +172,7 @@ func cacheKey(repoURL, gitPath, commit string) string {
 // verify drops what the history does not back up: evidence that does not exist,
 // and claims left with none.
 func (p *Profile) verify(h *History) {
-	p.SystemType = strings.Join(strings.Fields(p.SystemType), " ")
+	p.SystemType = truncate(strings.Join(strings.Fields(p.SystemType), " "), maxSystemLen)
 	p.SystemTypeEvidence = h.known(p.SystemTypeEvidence)
 	if p.SystemType == "" || len(p.SystemTypeEvidence) == 0 {
 		p.SystemType, p.SystemTypeEvidence = UnknownSystem, nil
@@ -167,7 +185,10 @@ func (p *Profile) verify(h *History) {
 func (h *History) backed(claims []Claim) []Claim {
 	var out []Claim
 	for _, c := range claims {
-		c.Text = strings.Join(strings.Fields(c.Text), " ")
+		if len(out) == maxClaims {
+			break
+		}
+		c.Text = truncate(strings.Join(strings.Fields(c.Text), " "), maxClaimLen)
 		c.Evidence = h.known(c.Evidence)
 		if c.Text != "" && len(c.Evidence) > 0 {
 			out = append(out, c)
@@ -226,25 +247,9 @@ func (h *History) Text() string {
 	return b.String()
 }
 
-// Text renders the profile for a prompt.
+// Text renders the profile for a prompt. The claims come from a repository
+// anyone may write to, so they go as quoted JSON and never as loose text.
 func (p *Profile) Text() string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "Type of system: %s\n", p.SystemType)
-	for _, s := range []struct {
-		title  string
-		claims []Claim
-	}{
-		{"Critical parts", p.CriticalParts},
-		{"Changes often", p.ChangesOften},
-		{"Has broken before", p.PastFailures},
-	} {
-		if len(s.claims) == 0 {
-			continue
-		}
-		fmt.Fprintf(&b, "%s:\n", s.title)
-		for _, c := range s.claims {
-			fmt.Fprintf(&b, "- %s (%s)\n", c.Text, strings.Join(c.Evidence, ", "))
-		}
-	}
-	return b.String()
+	data, _ := json.MarshalIndent(p, "", "  ") // only strings and ints, cannot fail
+	return string(data)
 }

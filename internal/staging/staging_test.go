@@ -104,6 +104,9 @@ func TestNextVersion(t *testing.T) {
 
 func TestS3Get(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("method = %s, want GET", r.Method)
+		}
 		switch r.URL.Path {
 		case "/main/ok":
 			_, _ = w.Write([]byte("data"))

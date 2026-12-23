@@ -20,6 +20,7 @@ import (
 	"crypto/tls"
 	"flag"
 	"os"
+	"strings"
 	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
@@ -267,8 +268,12 @@ func main() {
 
 	// 6c. Repository profiler: tells the LLM what kind of system it is looking at
 	profiler := &repoprofile.Profiler{
-		Source:     &repoprofile.GitSource{GitHubToken: os.Getenv("GITHUB_TOKEN")},
+		Source: &repoprofile.GitSource{
+			GitHubToken: os.Getenv("GITHUB_TOKEN"),
+			Private:     splitList(os.Getenv("REPO_PROFILE_PRIVATE")),
+		},
 		Summarizer: llmClient,
+		Allowed:    splitList(os.Getenv("REPO_PROFILE_ALLOWED")),
 	}
 	if stagingStore != nil {
 		profiler.Store = stagingStore
@@ -325,4 +330,9 @@ func main() {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
 	}
+}
+
+// splitList reads a comma separated environment variable.
+func splitList(v string) []string {
+	return strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ' ' })
 }

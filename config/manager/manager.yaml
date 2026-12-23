@@ -93,6 +93,10 @@ spec:
           requests:
             cpu: 10m
             memory: 64Mi
+        # Repository profiles, all optional (comma separated host, host/owner or host/owner/repo):
+        #   REPO_PROFILE_ALLOWED  what may be read, default github.com
+        #   REPO_PROFILE_PRIVATE  github.com repositories read with GITHUB_TOKEN. Anyone who
+        #                         can create a ChatSession can have these summarized by the LLM.
         # Repositories are cloned here to be profiled, then removed.
         volumeMounts:
         - name: tmp
